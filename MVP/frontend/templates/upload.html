@@ -1,0 +1,377 @@
+{% extends "base.html" %}
+
+{% block title %}上传文件 - 报关单PDF处理系统{% endblock %}
+
+{% block extra_css %}
+<style>
+    .upload-area {
+        border: 2px dashed #ccc;
+        border-radius: 10px;
+        padding: 40px;
+        text-align: center;
+        background-color: #fafafa;
+        transition: all 0.3s ease;
+        cursor: pointer;
+    }
+    
+    .upload-area:hover {
+        border-color: #007bff;
+        background-color: #f0f8ff;
+    }
+    
+    .upload-area.dragover {
+        border-color: #007bff;
+        background-color: #e3f2fd;
+    }
+    
+    .upload-icon {
+        font-size: 4rem;
+        color: #ccc;
+        margin-bottom: 1rem;
+    }
+    
+    .file-info {
+        background-color: #f8f9fa;
+        border-radius: 8px;
+        padding: 15px;
+        margin: 10px 0;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <!-- 页面标题 -->
+        <div class="text-center mb-4">
+            <h2>
+                <i class="fas fa-upload me-2"></i>
+                上传报关单PDF文件
+            </h2>
+            <p class="text-muted">请选择需要处理的PDF文件，系统将自动解析其中的商品信息</p>
+        </div>
+
+        <!-- 文件上传区域 -->
+        <div class="card">
+            <div class="card-body">
+                <div id="uploadArea" class="upload-area">
+                    <div class="upload-icon">
+                        <i class="fas fa-cloud-upload-alt"></i>
+                    </div>
+                    <h5>点击选择文件或拖拽文件到此处</h5>
+                    <p class="text-muted mb-3">支持PDF格式，最大文件大小16MB</p>
+                    
+                    <input type="file" id="fileInput" accept=".pdf" style="display: none;">
+                </div>
+
+                <!-- 文件信息显示 -->
+                <div id="fileInfo" class="file-info" style="display: none;">
+                    <div class="d-flex align-items-center">
+                        <i class="fas fa-file-pdf fa-2x text-danger me-3"></i>
+                        <div class="flex-grow-1">
+                            <h6 id="fileName" class="mb-1"></h6>
+                            <small id="fileSize" class="text-muted"></small>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline-danger" onclick="clearFile();">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 上传进度 -->
+                <div id="uploadProgress" class="mt-3" style="display: none;">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span id="progressStage">上传进度</span>
+                        <span id="progressText">0%</span>
+                    </div>
+                    <div class="progress">
+                        <div id="progressBar" class="progress-bar" role="progressbar" style="width: 0%"></div>
+                    </div>
+                    <div class="mt-2">
+                        <small id="progressStatus" class="text-muted">准备上传...</small>
+                    </div>
+                </div>
+
+                <!-- 操作按钮 -->
+                <div class="text-center mt-4">
+                    <button id="uploadBtn" class="btn btn-success btn-lg me-3" onclick="uploadFile();" disabled>
+                        <i class="fas fa-upload me-2"></i>
+                        上传并解析
+                    </button>
+                    <button class="btn btn-secondary btn-lg" onclick="location.href='{{ url_for('index') }}';">
+                        <i class="fas fa-arrow-left me-2"></i>
+                        返回首页
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 支持的文件格式说明 -->
+        <div class="card mt-4">
+            <div class="card-header bg-light">
+                <h6 class="mb-0">
+                    <i class="fas fa-info-circle me-2"></i>
+                    文件要求
+                </h6>
+            </div>
+            <div class="card-body">
+                <ul class="mb-0">
+                    <li>文件格式：仅支持PDF格式</li>
+                    <li>文件大小：最大16MB</li>
+                    <li>文件内容：包含商品信息的报关单</li>
+                    <li>文件质量：建议使用清晰、完整的PDF文件</li>
+                </ul>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+let selectedFile = null;
+
+// 页面加载完成后初始化
+$(document).ready(function() {
+    initializeUpload();
+});
+
+function initializeUpload() {
+    const uploadArea = document.getElementById('uploadArea');
+    const fileInput = document.getElementById('fileInput');
+    
+    // 点击上传区域选择文件
+    uploadArea.addEventListener('click', function() {
+        fileInput.click();
+    });
+    
+    // 文件选择处理
+    fileInput.addEventListener('change', function(e) {
+        handleFileSelect(e.target.files[0]);
+    });
+    
+    // 拖拽上传处理
+    uploadArea.addEventListener('dragover', function(e) {
+        e.preventDefault();
+        uploadArea.classList.add('dragover');
+    });
+    
+    uploadArea.addEventListener('dragleave', function(e) {
+        e.preventDefault();
+        uploadArea.classList.remove('dragover');
+    });
+    
+    uploadArea.addEventListener('drop', function(e) {
+        e.preventDefault();
+        uploadArea.classList.remove('dragover');
+        
+        const files = e.dataTransfer.files;
+        if (files.length > 0) {
+            handleFileSelect(files[0]);
+        }
+    });
+}
+
+function handleFileSelect(file) {
+    if (!file) return;
+    
+    // 检查文件类型
+    if (file.type !== 'application/pdf') {
+        showAlert('请选择PDF格式的文件', 'danger');
+        return;
+    }
+    
+    // 检查文件大小 (16MB)
+    if (file.size > 16 * 1024 * 1024) {
+        showAlert('文件大小超过16MB限制', 'danger');
+        return;
+    }
+    
+    selectedFile = file;
+    
+    // 显示文件信息
+    document.getElementById('fileName').textContent = file.name;
+    document.getElementById('fileSize').textContent = formatFileSize(file.size);
+    document.getElementById('fileInfo').style.display = 'block';
+    
+    // 启用上传按钮
+    document.getElementById('uploadBtn').disabled = false;
+    
+    showAlert('文件选择成功，可以开始上传', 'success');
+}
+
+function clearFile() {
+    selectedFile = null;
+    document.getElementById('fileInput').value = '';
+    document.getElementById('fileInfo').style.display = 'none';
+    document.getElementById('uploadProgress').style.display = 'none';
+    document.getElementById('uploadBtn').disabled = true;
+}
+
+function uploadFile() {
+    if (!selectedFile) {
+        showAlert('请先选择一个文件', 'warning');
+        return;
+    }
+    
+    const formData = new FormData();
+    formData.append('file', selectedFile);
+    
+    // 显示进度条
+    document.getElementById('uploadProgress').style.display = 'block';
+    document.getElementById('uploadBtn').disabled = true;
+    
+    // 初始化上传阶段
+    updateProgress(0, '上传进度', '开始上传文件...');
+    
+    // 使用XMLHttpRequest上传文件以支持进度监控
+    const xhr = new XMLHttpRequest();
+    
+    xhr.upload.addEventListener('progress', function(e) {
+        if (e.lengthComputable) {
+            const percent = Math.round((e.loaded / e.total) * 100);
+            const status = `正在上传文件... ${(e.loaded / 1024 / 1024).toFixed(1)}MB / ${(e.total / 1024 / 1024).toFixed(1)}MB`;
+            updateProgress(percent, '上传进度', status);
+        }
+    });
+    
+    xhr.addEventListener('load', function() {
+        if (xhr.status === 200) {
+            try {
+                const response = JSON.parse(xhr.responseText);
+                if (response.success) {
+                    updateProgress(100, '上传进度', '文件上传完成！');
+                    showAlert('文件上传成功，开始解析...', 'success');
+                    
+                    // 上传成功后自动解析
+                    setTimeout(() => {
+                        parseUploadedFile(response.file_id);
+                    }, 500);
+                } else {
+                    showAlert(response.message || '上传失败', 'danger');
+                    resetUploadState();
+                }
+            } catch (e) {
+                showAlert('响应格式错误', 'danger');
+                resetUploadState();
+            }
+        } else {
+            showAlert('上传失败，请重试', 'danger');
+            resetUploadState();
+        }
+    });
+    
+    xhr.addEventListener('error', function() {
+        showAlert('上传过程中发生错误', 'danger');
+        resetUploadState();
+    });
+    
+    xhr.open('POST', '/upload');
+    xhr.send(formData);
+}
+
+function parseUploadedFile(fileId) {
+    // 切换到解析阶段
+    updateProgress(0, '解析进度', '开始解析PDF文件...');
+    showAlert('正在解析PDF文件...', 'info');
+    
+    // 模拟解析进度
+    let parseProgress = 0;
+    const progressInterval = setInterval(() => {
+        parseProgress += Math.random() * 15 + 5; // 每次增加5-20%
+        if (parseProgress >= 95) {
+            parseProgress = 95;
+            clearInterval(progressInterval);
+        }
+        
+        let status;
+        if (parseProgress < 30) {
+            status = '正在读取PDF结构...';
+        } else if (parseProgress < 60) {
+            status = '正在提取商品信息...';
+        } else if (parseProgress < 85) {
+            status = '正在识别金额和税费...';
+        } else {
+            status = '正在验证解析结果...';
+        }
+        
+        updateProgress(Math.round(parseProgress), '解析进度', status);
+    }, 200);
+    
+    // 实际发起解析请求
+    fetch(`/parse/${fileId}`)
+        .then(response => response.json())
+        .then(data => {
+            clearInterval(progressInterval);
+            
+            if (data.success) {
+                // 解析成功，显示100%并跳转
+                updateProgress(100, '解析进度', '解析完成！准备跳转...');
+                showAlert('解析完成，正在跳转到商品信息页面...', 'success');
+                
+                setTimeout(() => {
+                    window.location.href = `/items/${fileId}`;
+                }, 1500);
+            } else {
+                updateProgress(0, '解析进度', '解析失败');
+                showAlert(data.message || '解析失败', 'danger');
+                resetUploadState();
+            }
+        })
+        .catch(error => {
+            clearInterval(progressInterval);
+            console.error('解析错误:', error);
+            updateProgress(0, '解析进度', '解析出错');
+            showAlert('解析过程中发生错误', 'danger');
+            resetUploadState();
+        });
+}
+
+function updateProgress(percent, stage = null, status = null) {
+    document.getElementById('progressBar').style.width = percent + '%';
+    document.getElementById('progressText').textContent = percent + '%';
+    
+    if (stage) {
+        document.getElementById('progressStage').textContent = stage;
+    }
+    
+    if (status) {
+        document.getElementById('progressStatus').textContent = status;
+    }
+}
+
+function resetUploadState() {
+    document.getElementById('uploadBtn').disabled = false;
+    document.getElementById('uploadProgress').style.display = 'none';
+    updateProgress(0, '上传进度', '准备上传...');
+}
+
+function formatFileSize(bytes) {
+    if (bytes === 0) return '0 Bytes';
+    const k = 1024;
+    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+}
+
+function showAlert(message, type) {
+    // 移除现有的alert
+    $('.alert').alert('close');
+    
+    // 创建新的alert
+    const alertHtml = `
+        <div class="alert alert-${type} alert-dismissible fade show" role="alert">
+            <i class="fas fa-${type === 'success' ? 'check-circle' : type === 'danger' ? 'exclamation-triangle' : 'info-circle'} me-2"></i>
+            ${message}
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+    `;
+    
+    // 插入到主容器顶部
+    $('main').prepend(alertHtml);
+    
+    // 移除自动消失功能，让用户手动关闭
+    // 所有提示都保持显示，直到用户主动关闭
+}
+</script>
+{% endblock %}

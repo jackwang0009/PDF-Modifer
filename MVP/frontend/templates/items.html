@@ -1,0 +1,549 @@
+{% extends "base.html" %}
+
+{% block title %}智能PDF修改 - 报关单智能处理系统{% endblock %}
+
+{% block extra_css %}
+<style>
+    .item-table {
+        background: white;
+        border-radius: 8px;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+    }
+    
+    .editable-amount {
+        background-color: #fff3cd;
+        border: 1px solid #ffeeba;
+        border-radius: 4px;
+        padding: 4px 8px;
+        width: 100px;
+        text-align: right;
+    }
+    
+    .editable-amount:focus {
+        background-color: #ffffff;
+        border-color: #007bff;
+        box-shadow: 0 0 0 0.2rem rgba(0,123,255,.25);
+    }
+    
+    .amount-changed {
+        background-color: #d1ecf1 !important;
+        border-color: #bee5eb !important;
+    }
+    
+    .summary-card {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+    }
+    
+    .total-card {
+        background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+        color: white;
+    }
+    
+    .btn-modify {
+        background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
+        border: none;
+        color: white;
+    }
+    
+    .btn-modify:hover {
+        background: linear-gradient(135deg, #43a3f5 0%, #00d4e5 100%);
+        color: white;
+    }
+    
+    .loading-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0,0,0,0.5);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 1050;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-lg-12">
+        <!-- 页面标题 -->
+        <div class="d-flex justify-content-between align-items-center mb-4">
+            <div>
+                <h2>
+                    <i class="fas fa-brain me-2"></i>
+                    智能PDF修改系统
+                </h2>
+                <p class="text-muted mb-0">
+                    编辑商品金额，使用智能格式检测技术自动执行6步完整处理流程
+                    <span class="badge bg-info ms-2">智能处理</span>
+                </p>
+            </div>
+            <div>
+                <button class="btn btn-outline-secondary me-2" onclick="location.href='{{ url_for('upload_file') }}';">
+                    <i class="fas fa-upload me-2"></i>
+                    上传新文件
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if parsed_data and parsed_data['success'] %}
+<div class="row">
+    <!-- 统计信息 -->
+    <div class="col-md-4 mb-4">
+        <div class="card summary-card">
+            <div class="card-body text-center">
+                <h3 class="display-6">{{ parsed_data.total_items }}</h3>
+                <p class="mb-0">商品总数</p>
+            </div>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card total-card">
+            <div class="card-body text-center">
+                <h3 class="display-6" id="currentTotal">计算中...</h3>
+                <p class="mb-0">当前总金额</p>
+            </div>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card bg-success text-white">
+            <div class="card-body text-center">
+                <h3 class="display-6" id="changedCount">0</h3>
+                <p class="mb-0">已修改项目</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row">
+    <div class="col-lg-12">
+        <!-- 商品信息表格 -->
+        <div class="card item-table">
+            <div class="card-header bg-light">
+                <div class="d-flex justify-content-between align-items-center">
+                    <h5 class="mb-0">
+                        <i class="fas fa-table me-2"></i>
+                        商品详情
+                    </h5>
+                    <button type="button" class="btn btn-sm btn-outline-primary" onclick="resetAllChanges();">
+                        <i class="fas fa-undo me-1"></i>
+                        重置所有修改
+                    </button>
+                </div>
+            </div>
+            <div class="card-body">
+                <div class="table-responsive">
+                    <table class="table table-hover">
+                        <thead class="table-light">
+                            <tr>
+                                <th>序号</th>
+                                <th>商品描述</th>
+                                <th>原始金额</th>
+                                <th>修改后金额</th>
+                                <th>相关税费</th>
+                                <th>相关代码</th>
+                                <th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="itemsTableBody">
+                            {% for item in parsed_data['items'] %}
+                            <tr data-line-no="{{ item.line_no }}">
+                                <td>
+                                    <span class="badge bg-primary">{{ item.line_no }}</span>
+                                </td>
+                                <td>
+                                    <div class="fw-bold">{{ item.description or '未识别' }}</div>
+                                </td>
+                                <td>
+                                    <span class="badge bg-secondary original-amount">{{ item.amount }}</span>
+                                </td>
+                                <td>
+                                    <input type="number" 
+                                           class="form-control editable-amount" 
+                                           value="{{ item.amount }}" 
+                                           data-original="{{ item.amount }}"
+                                           step="0.01"
+                                           min="0"
+                                           onchange="handleAmountChange(this);">
+                                </td>
+                                <td>
+                                    {% if item.taxes %}
+                                        {% for tax in item.taxes %}
+                                        <span class="badge bg-info me-1">{{ tax }}</span>
+                                        {% endfor %}
+                                        <div class="small text-muted">总计: {{ "%.2f"|format(item.total_tax) }}</div>
+                                    {% else %}
+                                        <span class="text-muted">无税费</span>
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    {% if item.codes %}
+                                        {% for code in item.codes %}
+                                        <span class="badge bg-warning text-dark">{{ code }}</span>
+                                        {% endfor %}
+                                    {% else %}
+                                        <span class="text-muted">无代码</span>
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    <button type="button" 
+                                            class="btn btn-sm btn-outline-secondary reset-btn" 
+                                            onclick="resetSingleItem(this);"
+                                            disabled>
+                                        <i class="fas fa-undo"></i>
+                                    </button>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 修改操作面板 -->
+<div class="row mt-4">
+    <div class="col-lg-12">
+        <div class="card">
+            <div class="card-body">
+                <div class="row align-items-center">
+                    <div class="col-md-8">
+                        <h6 class="mb-1">🧠 智能PDF修改</h6>
+                        <p class="text-muted mb-0">
+                            使用智能格式检测技术，自动执行6步完整处理流程，确保最佳修改效果
+                        </p>
+                        <div class="mt-2">
+                            <small class="badge bg-info me-2">
+                                <i class="fas fa-brain me-1"></i>智能格式检测
+                            </small>
+                            <small class="badge bg-success me-2">
+                                <i class="fas fa-calculator me-1"></i>自动计算
+                            </small>
+                            <small class="badge bg-warning text-dark">
+                                <i class="fas fa-magic me-1"></i>6步处理
+                            </small>
+                        </div>
+                    </div>
+                    <div class="col-md-4 text-end">
+                        <button id="submitModifications" 
+                                class="btn btn-modify btn-lg w-100" 
+                                onclick="submitModifications();"
+                                disabled>
+                            <i class="fas fa-brain me-2"></i>
+                            智能修改PDF
+                        </button>
+                        <small class="d-block text-info mt-2">
+                            <i class="fas fa-info-circle me-1"></i>
+                            智能分析 + 格式保持 + 自动计算
+                        </small>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% else %}
+<div class="row">
+    <div class="col-lg-12">
+        <div class="card">
+            <div class="card-body text-center py-5">
+                <i class="fas fa-exclamation-triangle fa-3x text-warning mb-3"></i>
+                <h4>解析数据不可用</h4>
+                <p class="text-muted">请重新上传PDF文件进行解析</p>
+                <a href="{{ url_for('upload_file') }}" class="btn btn-primary">
+                    <i class="fas fa-upload me-2"></i>
+                    上传文件
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
+<!-- 加载遮罩 -->
+<div id="loadingOverlay" class="loading-overlay" style="display: none;">
+    <div class="text-center">
+        <div class="spinner-border text-light" style="width: 3rem; height: 3rem;" role="status">
+            <span class="visually-hidden">处理中...</span>
+        </div>
+        <div class="mt-3 text-white">
+            <h5 id="loadingText">正在处理...</h5>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+let modifications = {};
+let fileId = "{{ file_id }}";
+
+// 安全加载商品数据
+let originalData = {% if parsed_data and parsed_data['items'] %}{{ parsed_data['items'] | tojson | safe }}{% else %}[]{% endif %};
+
+$(document).ready(function() {
+    calculateCurrentTotal();
+    updateChangedCount();
+});
+
+function handleAmountChange(input) {
+    const row = input.closest('tr');
+    const lineNo = row.dataset.lineNo;
+    const originalAmount = input.dataset.original;
+    const newAmount = input.value;
+    
+    // 验证输入
+    if (newAmount === '' || isNaN(newAmount) || parseFloat(newAmount) < 0) {
+        showAlert('请输入有效的金额', 'warning');
+        input.value = originalAmount;
+        return;
+    }
+    
+    // 检查是否有变化
+    if (parseFloat(newAmount) !== parseFloat(originalAmount)) {
+        input.classList.add('amount-changed');
+        row.querySelector('.reset-btn').disabled = false;
+        
+        // 记录修改
+        modifications[lineNo] = {
+            line_no: lineNo,
+            original_amount: originalAmount,
+            new_amount: newAmount
+        };
+    } else {
+        input.classList.remove('amount-changed');
+        row.querySelector('.reset-btn').disabled = true;
+        
+        // 移除修改记录
+        delete modifications[lineNo];
+    }
+    
+    updateUI();
+}
+
+function resetSingleItem(button) {
+    const row = button.closest('tr');
+    const input = row.querySelector('.editable-amount');
+    const originalAmount = input.dataset.original;
+    const lineNo = row.dataset.lineNo;
+    
+    input.value = originalAmount;
+    input.classList.remove('amount-changed');
+    button.disabled = true;
+    
+    delete modifications[lineNo];
+    updateUI();
+}
+
+function resetAllChanges() {
+    const inputs = document.querySelectorAll('.editable-amount');
+    inputs.forEach(input => {
+        const originalAmount = input.dataset.original;
+        input.value = originalAmount;
+        input.classList.remove('amount-changed');
+    });
+    
+    const resetButtons = document.querySelectorAll('.reset-btn');
+    resetButtons.forEach(button => {
+        button.disabled = true;
+    });
+    
+    modifications = {};
+    updateUI();
+    showAlert('已重置所有修改', 'info');
+}
+
+function calculateCurrentTotal() {
+    const inputs = document.querySelectorAll('.editable-amount');
+    let total = 0;
+    
+    inputs.forEach(input => {
+        const amount = parseFloat(input.value) || 0;
+        total += amount;
+    });
+    
+    document.getElementById('currentTotal').textContent = total.toFixed(2);
+}
+
+function updateChangedCount() {
+    const count = Object.keys(modifications).length;
+    document.getElementById('changedCount').textContent = count;
+    
+    // 更新提交按钮状态
+    const submitBtn = document.getElementById('submitModifications');
+    submitBtn.disabled = count === 0;
+}
+
+function updateUI() {
+    calculateCurrentTotal();
+    updateChangedCount();
+}
+
+function submitModifications() {
+    if (Object.keys(modifications).length === 0) {
+        showAlert('没有需要提交的修改', 'warning');
+        return;
+    }
+    
+    const confirmMessage = `确定要使用智能模式提交 ${Object.keys(modifications).length} 项修改吗？\n\n智能修改将执行：\n• 智能格式检测\n• 自动计算税费和总额\n• 6步完整处理流程\n• 生成高质量PDF文件`;
+    
+    if (!confirm(confirmMessage)) {
+        return;
+    }
+    
+    showLoadingOverlay('正在执行智能PDF修改（包含6步完整处理）...');
+    
+    const modificationData = {
+        items: Object.values(modifications)
+    };
+    
+    fetch(`/modify/${fileId}`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(modificationData)
+    })
+    .then(response => response.json())
+    .then(data => {
+        hideLoadingOverlay();
+        
+        // 调试：打印完整响应
+        console.log('Modification response:', data);
+        
+        if (data.success) {
+            showAlert('PDF智能修改成功！', 'success');
+            
+            // 构建成功提示HTML
+            let downloadHtml = `
+                <div class="alert alert-success alert-dismissible fade show mt-3" role="alert">
+                    <i class="fas fa-check-circle me-2"></i>
+                    <strong>PDF智能修改成功！</strong> 您的智能PDF文件已生成。
+            `;
+            
+            // 显示智能处理详情
+            if (data.steps_completed) {
+                downloadHtml += `
+                    <div class="mt-2 mb-2">
+                        <small class="text-success">
+                            <i class="fas fa-brain me-1"></i>
+                            完成 ${data.steps_completed.length} 个智能处理步骤
+                        </small>
+                    </div>
+                `;
+            }
+            
+            if (data.features) {
+                downloadHtml += `
+                    <div class="mb-2">
+                        <small class="d-block text-muted">智能功能：</small>
+                        <small class="text-muted">
+                            ${data.features.join(' • ')}
+                        </small>
+                    </div>
+                `;
+            }
+            
+            // 检查下载URL
+            if (data.download_url) {
+                console.log('Download URL found:', data.download_url);
+                console.log('Output file:', data.output_file);
+                
+                // 提取文件名用于下载属性
+                const filename = data.output_file || 'modified.pdf';
+                console.log('Download filename will be:', filename);
+                
+                downloadHtml += `
+                        <div class="mt-2">
+                            <a href="${data.download_url}" class="btn btn-success btn-sm" download="${filename}" onclick="console.log('下载链接被点击:', '${data.download_url}')">
+                                <i class="fas fa-download me-1"></i>
+                                下载智能修改PDF
+                            </a>
+                        </div>
+                `;
+            } else {
+                console.error('No download_url in response');
+                downloadHtml += `
+                        <div class="mt-2">
+                            <span class="text-muted">下载链接生成中...</span>
+                        </div>
+                `;
+            }
+            
+            downloadHtml += `
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+            `;
+            
+            // 添加下载按钮到页面顶部
+            try {
+                const container = $('main');  // 修正选择器：main标签本身就是container
+                console.log('Container found:', container.length);
+                
+                if (container.length > 0) {
+                    container.prepend(downloadHtml);
+                    console.log('Download button added successfully');
+                } else {
+                    console.error('Container element not found');
+                    // 备用方案：添加到body顶部
+                    $('body').prepend(downloadHtml);
+                }
+            } catch (error) {
+                console.error('Error adding download button:', error);
+            }
+            
+            // 重置修改状态
+            modifications = {};
+            updateUI();
+            
+        } else {
+            showAlert(data.message || '生成PDF失败', 'danger');
+        }
+    })
+    .catch(error => {
+        hideLoadingOverlay();
+        console.error('提交修改错误:', error);
+        showAlert('提交过程中发生错误', 'danger');
+    });
+}
+
+function showLoadingOverlay(text) {
+    document.getElementById('loadingText').textContent = text;
+    document.getElementById('loadingOverlay').style.display = 'flex';
+}
+
+function hideLoadingOverlay() {
+    document.getElementById('loadingOverlay').style.display = 'none';
+}
+
+function showAlert(message, type) {
+    // 移除现有的alert
+    $('.alert').alert('close');
+    
+    // 创建新的alert
+    const alertHtml = `
+        <div class="alert alert-${type} alert-dismissible fade show" role="alert">
+            <i class="fas fa-${type === 'success' ? 'check-circle' : type === 'danger' ? 'exclamation-triangle' : 'info-circle'} me-2"></i>
+            ${message}
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+    `;
+    
+    // 插入到主容器顶部
+    $('main').prepend(alertHtml);
+    
+    // 移除自动消失功能，让用户手动关闭
+    // 所有提示都保持显示，直到用户主动关闭
+}
+</script>
+{% endblock %}
