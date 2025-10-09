@@ -1,0 +1,23 @@
+# This compose file is for demonstration only, do not use in prod.
+
+networks:
+  app-network:
+    driver: bridge
+
+services:
+  # PDF处理应用
+  pdf-app:
+    build: .
+    container_name: pdf-processor-app
+    ports:
+      - "5000:5000"  # PDF处理应用主端口
+    volumes:
+      - ./uploads:/app/uploads
+      - ./outputs:/app/outputs
+      - ./logs:/app/logs
+    environment:
+      - FLASK_ENV=production
+      - PYTHONPATH=/app
+    networks:
+      - app-network
+    restart: unless-stopped

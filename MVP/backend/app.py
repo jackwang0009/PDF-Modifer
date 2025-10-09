@@ -5,25 +5,32 @@
 提供文件上传、PDF解析、商品信息展示和PDF修改功能
 """
 
-from flask import Flask, request, jsonify, render_template, send_file, flash, redirect, url_for
+from flask import Flask, request, jsonify, render_template, send_file, flash, redirect, url_for, session
 from werkzeug.utils import secure_filename
 import os
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 import traceback
 import time
+# from dotenv import load_dotenv  # 暂时注释掉，因为不是必需的
 
 from pdf_parser import TaxFormParser
-from smart_pdf_modifier import SmartTaxFormModifier
+from pdf_modifier import TaxFormModifier
 from logger_config import get_logger, get_system_logger, create_audit_log
+
+# 获取项目根目录
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 app = Flask(__name__, 
            template_folder='../frontend/templates',
            static_folder='../frontend/static')
 
-app.secret_key = 'your-secret-key-here'  # 在生产环境中应该使用随机密钥
+# 应用配置
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=7)  # 会话有效期7天
+
+# 认证功能已删除
 
 # 初始化日志系统
 system_logger = get_system_logger()
@@ -109,6 +116,8 @@ def upload_file():
     if request.method == 'GET':
         app_logger.debug("显示文件上传页面")
         return render_template('upload.html')
+    
+    # 认证功能已删除 - 直接允许上传
     
     request_id = getattr(request, 'request_id', 'unknown')
     client_ip = request.environ.get('HTTP_X_REAL_IP', request.remote_addr)
@@ -381,12 +390,12 @@ def api_get_items(file_id):
 
 @app.route('/modify/<file_id>', methods=['POST'])
 def modify_pdf(file_id):
-    """智能修改PDF文件 - 基于complete_627a_transformation_smart.py的通用化版本"""
+    """修改PDF文件 - 使用新的修改策略（基于pdf_modifier.py）"""
     request_id = getattr(request, 'request_id', 'unknown')
     modification_logger = get_logger("pdf_modification")
     
     try:
-        modification_logger.info(f"开始PDF智能修改 - 文件ID: {file_id} - 请求ID: {request_id}")
+        modification_logger.info(f"开始PDF修改 - 文件ID: {file_id} - 请求ID: {request_id}")
         
         # 获取修改数据
         modifications = request.json
@@ -437,10 +446,35 @@ def modify_pdf(file_id):
                                    "output_file": output_filename
                                })
         
-        # 执行智能PDF修改
+        # 若前端未带坐标，尝试从解析结果中合并 position_info
+        try:
+            parsed_path = os.path.join(OUTPUT_FOLDER, f"{file_id}_parsed.json")
+            if os.path.exists(parsed_path):
+                with open(parsed_path, 'r', encoding='utf-8') as f:
+                    parsed_data = json.load(f)
+                # 构建按行号的 position_info 映射
+                pos_map = {}
+                for it in parsed_data.get('items', []):
+                    ln = str(it.get('line_no', '')).zfill(3)
+                    pos_map[ln] = it.get('position_info', {})
+                # 合并进前端的 modifications
+                enriched_items = []
+                for it in modifications.get('items', []) or []:
+                    ln = str(it.get('line_no', '')).zfill(3)
+                    it_pos = it.get('position_info') or pos_map.get(ln) or {}
+                    enriched_items.append({
+                        'line_no': ln,
+                        'new_amount': it.get('new_amount', ''),
+                        'position_info': it_pos
+                    })
+                modifications = {'items': enriched_items}
+        except Exception as _:
+            pass
+
+        # 执行PDF修改（使用新策略）
         start_time = time.time()
-        smart_modifier = SmartTaxFormModifier()
-        result = smart_modifier.modify_pdf(input_filepath, modifications, output_filepath)
+        modifier = TaxFormModifier()
+        result = modifier.modify_pdf(input_filepath, modifications, output_filepath)
         modification_duration = time.time() - start_time
         
         if result['success']:
@@ -449,7 +483,7 @@ def modify_pdf(file_id):
             modifications_applied = result.get('modifications_applied', [])
             calculations_updated = result.get('calculations_updated', [])
             
-            modification_logger.info(f"PDF智能修改成功 - 文件ID: {file_id}, 输出大小: {output_file_size} bytes, 耗时: {modification_duration:.3f}s - 请求ID: {request_id}",
+            modification_logger.info(f"PDF修改成功 - 文件ID: {file_id}, 输出大小: {output_file_size} bytes, 耗时: {modification_duration:.3f}s - 请求ID: {request_id}",
                                    extra={
                                        "output_size": output_file_size,
                                        "modification_duration": modification_duration,
@@ -462,7 +496,7 @@ def modify_pdf(file_id):
             create_audit_log("pdf_modification_success", None, file_id, {
                 "input_file": upload_files[0],
                 "output_file": output_filename,
-                "modification_type": "smart",
+                "modification_type": "standard",
                 "items_modified": items_count,
                 "modification_duration": modification_duration,
                 "steps_completed": steps_completed,
@@ -471,17 +505,17 @@ def modify_pdf(file_id):
             
             return jsonify({
                 'success': True,
-                'message': 'PDF智能修改成功',
-                'modification_type': 'smart',
+                'message': 'PDF修改成功',
+                'modification_type': 'standard',
                 'output_file': output_filename,
                 'download_url': f'/download/{output_filename}',
                 'steps_completed': steps_completed,
                 'modifications_applied': modifications_applied,
                 'calculations_updated': calculations_updated,
                 'features': [
-                    '智能格式检测',
+                    '格式检测',
                     '自动计算总额',
-                    '6步完整处理流程',
+                    '完整处理流程',
                     '字体格式一致性保证'
                 ],
                 'performance': {
@@ -493,7 +527,7 @@ def modify_pdf(file_id):
             error_message = result.get('message', '未知错误')
             errors = result.get('errors', [])
             
-            modification_logger.error(f"PDF智能修改失败 - 文件ID: {file_id}, 错误: {error_message}, 耗时: {modification_duration:.3f}s - 请求ID: {request_id}",
+            modification_logger.error(f"PDF修改失败 - 文件ID: {file_id}, 错误: {error_message}, 耗时: {modification_duration:.3f}s - 请求ID: {request_id}",
                                     extra={
                                         "modification_duration": modification_duration,
                                         "error_message": error_message,
@@ -502,7 +536,7 @@ def modify_pdf(file_id):
             
             create_audit_log("pdf_modification_failed", None, file_id, {
                 "input_file": upload_files[0],
-                "modification_type": "smart",
+                "modification_type": "standard",
                 "error": error_message,
                 "modification_duration": modification_duration
             })
@@ -515,7 +549,7 @@ def modify_pdf(file_id):
         
     except Exception as e:
         error_msg = str(e)
-        modification_logger.error(f"PDF智能修改异常: {error_msg} - 文件ID: {file_id} - 请求ID: {request_id}",
+        modification_logger.error(f"PDF修改异常: {error_msg} - 文件ID: {file_id} - 请求ID: {request_id}",
                                 extra={
                                     "error_type": type(e).__name__,
                                     "file_id": file_id
@@ -530,7 +564,7 @@ def modify_pdf(file_id):
         
         return jsonify({
             'success': False,
-            'message': f'智能修改失败: {error_msg}'
+            'message': f'修改失败: {error_msg}'
         }), 500
 
 @app.route('/download/<filename>')
@@ -576,7 +610,7 @@ def status():
             'upload_folder': os.path.exists(UPLOAD_FOLDER),
             'output_folder': os.path.exists(OUTPUT_FOLDER),
             'parser_available': True,
-            'smart_modifier_available': True,
+            'modifier_available': True,
             'timestamp': datetime.now().isoformat()
         }
         

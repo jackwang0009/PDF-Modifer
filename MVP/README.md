@@ -39,7 +39,6 @@ docker-compose logs -f app
 ├── logs/              # 日志文件目录
 ├── Dockerfile         # Docker镜像配置
 ├── docker-compose.yml # Docker编排配置
-├── nginx.conf         # Nginx配置
 └── requirements.txt   # Python依赖
 ```
 

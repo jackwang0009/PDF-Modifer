@@ -41,21 +41,20 @@ sleep 10
 
 # 检查服务状态
 echo "🔍 检查服务状态..."
-if curl -f http://localhost/status > /dev/null 2>&1; then
+if curl -f http://localhost:5000/status > /dev/null 2>&1; then
     echo "✅ 部署成功！"
     echo ""
     echo "🎉 服务访问地址："
-    echo "   HTTP:  http://localhost"
-    echo "   API:   http://localhost/status"
+    echo "   HTTP:  http://localhost:5000"
+    echo "   API:   http://localhost:5000/status"
     echo ""
     echo "📊 服务状态："
     docker-compose ps
     echo ""
     echo "📝 查看日志命令："
-    echo "   docker-compose logs -f app"
-    echo "   docker-compose logs -f nginx"
+    echo "   docker-compose logs -f pdf-app"
 else
     echo "❌ 部署失败，请检查日志："
-    echo "   docker-compose logs app"
+    echo "   docker-compose logs pdf-app"
     exit 1
 fi

@@ -28,4 +28,10 @@ if __name__ == '__main__':
     print(f"输出目录: {os.path.join(current_dir, 'outputs')}")
     print("=" * 60)
     
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    # 开发环境使用Flask开发服务器
+    # 生产环境使用Gunicorn
+    if os.getenv('FLASK_ENV') == 'development':
+        app.run(debug=True, host='0.0.0.0', port=5000)
+    else:
+        # Gunicorn会直接使用app对象，不需要调用run()
+        pass
