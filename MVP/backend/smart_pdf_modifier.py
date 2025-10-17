@@ -5,7 +5,7 @@
 保留智能格式检测功能，支持动态数据输入
 """
 
-import fitz
+import pymupdf as fitz
 import os
 import time
 from typing import Dict, List, Optional, Tuple

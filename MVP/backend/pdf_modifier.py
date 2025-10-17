@@ -5,7 +5,7 @@ PDF修改器 - 通用报税单PDF修改功能
 基于原始脚本重构，支持动态修改商品金额和相关计算
 """
 
-import fitz
+import pymupdf as fitz
 import os
 import re
 from typing import Dict, List, Optional, Tuple

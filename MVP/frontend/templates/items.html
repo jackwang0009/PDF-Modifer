@@ -132,10 +132,16 @@
                         <i class="fas fa-table me-2"></i>
                         商品详情
                     </h5>
-                    <button type="button" class="btn btn-sm btn-outline-primary" onclick="resetAllChanges();">
-                        <i class="fas fa-undo me-1"></i>
-                        重置所有修改
-                    </button>
+                    <div class="btn-group" role="group">
+                        <button type="button" class="btn btn-sm btn-outline-info" onclick="sortItemsTable();" title="按序号升序排列商品">
+                            <i class="fas fa-sort-numeric-up me-1"></i>
+                            排序
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline-primary" onclick="resetAllChanges();">
+                            <i class="fas fa-undo me-1"></i>
+                            重置所有修改
+                        </button>
+                    </div>
                 </div>
             </div>
             <div class="card-body">
@@ -289,12 +295,140 @@ let modifications = {};
 let fileId = "{{ file_id }}";
 
 // 安全加载商品数据
-let originalData = {% if parsed_data and parsed_data['items'] %}{{ parsed_data['items'] | tojson | safe }}{% else %}[]{% endif %};
+let originalData = {% if parsed_data and parsed_data['items'] %}{{ parsed_data['items'] | tojson }}{% else %}[]{% endif %};
 
 $(document).ready(function() {
+    console.log('页面加载完成，开始初始化...');
+    
+    // 在页面加载时对商品进行排序
+    setTimeout(function() {
+        console.log('开始执行排序...');
+        sortItemsTable();
+    }, 100);
+    
     calculateCurrentTotal();
     updateChangedCount();
 });
+
+function sortItemsTable() {
+    console.log('🔄 开始执行商品排序...');
+    
+    const tableBody = document.getElementById('itemsTableBody');
+    console.log('📋 表格主体:', tableBody);
+    
+    if (!tableBody) {
+        console.error('❌ 未找到商品表格 (itemsTableBody)');
+        return;
+    }
+    
+    // 获取所有商品行
+    const rows = Array.from(tableBody.querySelectorAll('tr[data-line-no]'));
+    console.log('📦 找到商品行数量:', rows.length);
+    
+    if (rows.length === 0) {
+        console.warn('⚠️ 没有商品需要排序');
+        return;
+    }
+    
+    // 记录排序前的顺序和排序键值
+    const beforeOrder = rows.map(row => {
+        const lineNo = row.dataset.lineNo;
+        const sortKey = getLineNoSortKey(lineNo);
+        console.log(`🔢 商品 ${lineNo} → 排序键: ${sortKey}`);
+        return lineNo;
+    });
+    
+    console.log('📋 排序前顺序:', beforeOrder.join(' → '));
+    
+    // 按line_no排序
+    rows.sort((a, b) => {
+        const lineNoA = a.dataset.lineNo || '';
+        const lineNoB = b.dataset.lineNo || '';
+        const keyA = getLineNoSortKey(lineNoA);
+        const keyB = getLineNoSortKey(lineNoB);
+        
+        console.log(`⚖️ 比较: ${lineNoA}(${keyA}) vs ${lineNoB}(${keyB}) = ${keyA - keyB}`);
+        return keyA - keyB;
+    });
+    
+    // 记录排序后的顺序
+    const afterOrder = rows.map(row => row.dataset.lineNo);
+    console.log('📋 排序后顺序:', afterOrder.join(' → '));
+    
+    // 检查是否需要排序
+    const needsSorting = !beforeOrder.every((lineNo, index) => lineNo === afterOrder[index]);
+    console.log('🤔 需要重新排列DOM?', needsSorting);
+    
+    if (needsSorting) {
+        console.log('🔄 开始重新排列DOM元素...');
+        
+        // 重新排列表格行
+        rows.forEach((row, index) => {
+            console.log(`📍 移动第${index + 1}行: ${row.dataset.lineNo}`);
+            tableBody.appendChild(row);
+        });
+        
+        console.log('✅ DOM重排完成');
+        
+        // 显示排序成功提示
+        if (typeof showAlert === 'function') {
+            showAlert('商品已按序号升序排列', 'success');
+        } else {
+            console.log('✅ 商品已按序号升序排列');
+        }
+        
+        console.log('🎉 商品表格排序完成!');
+        console.log('📊 最终结果:', afterOrder.join(' → '));
+    } else {
+        console.log('ℹ️ 商品已经按正确顺序排列');
+        
+        if (typeof showAlert === 'function') {
+            showAlert('商品已经按正确顺序排列', 'info');
+        }
+    }
+}
+
+function getLineNoSortKey(lineNo) {
+    try {
+        console.log(`🔍 解析line_no: "${lineNo}"`);
+        
+        if (lineNo) {
+            const numbers = lineNo.match(/\d+/);
+            console.log(`🔢 匹配到的数字:`, numbers);
+            
+            if (numbers && numbers[0]) {
+                const sortKey = parseInt(numbers[0]);
+                console.log(`✅ ${lineNo} → ${sortKey}`);
+                return sortKey;
+            }
+        }
+        
+        console.log(`⚠️ ${lineNo} → 999999 (无法提取数字)`);
+        return 999999;
+        
+    } catch (error) {
+        console.error('❌ 解析line_no失败:', lineNo, error);
+        return 999999;
+    }
+}
+
+// 测试函数 - 可在控制台手动调用
+function testSorting() {
+    console.log('🧪 开始排序测试...');
+    console.log('📊 当前页面中的所有tr元素:');
+    
+    const allRows = document.querySelectorAll('#itemsTableBody tr');
+    allRows.forEach((row, index) => {
+        console.log(`  行${index + 1}:`, row.dataset.lineNo, row.outerHTML.substring(0, 100) + '...');
+    });
+    
+    console.log('🔄 执行排序...');
+    sortItemsTable();
+}
+
+// 在全局作用域暴露测试函数
+window.testSorting = testSorting;
+window.sortItemsTable = sortItemsTable;
 
 function handleAmountChange(input) {
     const row = input.closest('tr');
