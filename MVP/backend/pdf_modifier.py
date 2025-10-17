@@ -77,6 +77,7 @@ class TaxFormModifier:
         """初始化修改器"""
         self.doc = None
         self.embedded_fonts = {}  # 存储每页嵌入的字体名称 {page_index: {'bold': 'F1', 'regular': 'F2'}}
+        self.font_cache = {}  # 字体对象缓存，避免重复创建 {fontfile_path: Font对象}
     
     def modify_pdf(self, input_path: str, modifications: Dict, output_path: str) -> Dict:
         """
@@ -93,7 +94,14 @@ class TaxFormModifier:
                       "position_info": {
                         "page_num": 1,  # 可选
                         "amounts": [[x0,y0,x1,y1], ...],
-                        "taxes": [ {"fee_bbox": [x0,y0,x1,y1], "rate": "7.5%"}, ... ]
+                        "taxes": [ 
+                          {
+                            "fee_bbox": [x0,y0,x1,y1], 
+                            "rate": "7.5%",
+                            "rate_bbox": [x0,y0,x1,y1]  # 可选，税率文本的bbox，用于Y轴对齐
+                          }, 
+                          ... 
+                        ]
                       }
                     }
                   ]
@@ -248,7 +256,8 @@ class TaxFormModifier:
                 for k, tx in enumerate(tax_items, 1):
                     fee_bbox = tx.get('fee_bbox') or tx.get('bbox')
                     rate_raw = tx.get('rate')
-                    logger.debug(f"商品{line_no}: 处理第{k}个税费项, bbox={fee_bbox}, rate={rate_raw}")
+                    rate_bbox = tx.get('rate_bbox')  # 税率文本的bbox
+                    logger.debug(f"商品{line_no}: 处理第{k}个税费项, fee_bbox={fee_bbox}, rate={rate_raw}, rate_bbox={rate_bbox}")
                     
                     if not fee_bbox or amount_val is None:
                         logger.warning(f"商品{line_no}: 第{k}个税费项缺少必要信息，跳过")
@@ -314,14 +323,18 @@ class TaxFormModifier:
                             self._write_text_with_format(page, rect, new_fee, fmt)
                     tax_replaced += 1
                     logger.info(f"商品{line_no}: 成功替换第{k}个税费为 '{new_fee}' 在坐标 {fee_bbox}")
-                    results['modifications_applied'].append({
+                    tax_mod = {
                         'type': 'tax', 
                         'line_no': line_no, 
                         'page': page_index + 1, 
                         'rect': fee_bbox, 
                         'rate': rate_raw,
                         'original_is_bold': bool(fmt.get('flags', 0) & 16)  # 保存原始粗体属性
-                    })
+                    }
+                    # 保存税率bbox，用于Y轴对齐
+                    if rate_bbox and isinstance(rate_bbox, (list, tuple)) and len(rate_bbox) == 4:
+                        tax_mod['rate_bbox'] = rate_bbox
+                    results['modifications_applied'].append(tax_mod)
 
                 total_tax_replacements += tax_replaced
                 logger.info(f"商品{line_no}: 完成{tax_replaced}个税费的替换")
@@ -359,6 +372,93 @@ class TaxFormModifier:
             else:
                 logger.warning("计算的总金额为0，跳过Total Entered Value更新")
 
+            # 处理Total Duty总税费（自动计算所有商品税费之和）
+            logger.info("开始计算并更新Total Duty总税费")
+            
+            # 计算所有已修改商品的税费总和
+            total_duty = 0.0
+            duty_count = 0
+            for mod in results['modifications_applied']:
+                if mod.get('type') == 'tax':
+                    try:
+                        # 从rect位置读取当前税费值
+                        line_no = mod.get('line_no')
+                        page_num = mod.get('page', 1)
+                        rect_list = mod.get('rect', [])
+                        
+                        if rect_list and len(rect_list) == 4:
+                            page_index = page_num - 1
+                            if 0 <= page_index < len(self.doc):
+                                page = self.doc[page_index]
+                                rect = fitz.Rect(rect_list)
+                                
+                                # 读取当前税费值
+                                text_dict = page.get_text("dict", clip=rect)
+                                if text_dict and 'blocks' in text_dict:
+                                    for blk in text_dict['blocks']:
+                                        for ln in blk.get('lines', []):
+                                            for sp in ln.get('spans', []):
+                                                tax_text = sp.get('text', '').strip()
+                                                if tax_text:
+                                                    # 解析税费金额（移除逗号）
+                                                    tax_val = float(tax_text.replace(',', ''))
+                                                    total_duty += tax_val
+                                                    duty_count += 1
+                                                    logger.debug(f"商品{line_no}税费: {tax_val} (累计: {total_duty})")
+                                                    break
+                    except Exception as e:
+                        logger.warning(f"读取商品{line_no}税费失败: {e}")
+            
+            logger.info(f"计算的Total Duty: {total_duty:.2f} (共{duty_count}个税费项)")
+            
+            if total_duty > 0:
+                duty_result = self._update_total_duty(total_duty)
+                if duty_result['success']:
+                    logger.info(f"✓ Total Duty更新成功: {duty_result['message']}")
+                    results['modifications_applied'].extend(duty_result.get('modifications', []))
+                    results['steps_completed'].append('total_duty_updated')
+                else:
+                    logger.warning(f"Total Duty更新失败: {duty_result['message']}")
+                    results['errors'].append(duty_result.get('error', 'total_duty_update_failed'))
+            else:
+                logger.warning("计算的总税费为0，跳过Total Duty更新")
+
+            # 处理Total（总计）= Total Duty + Tax + Other
+            logger.info("开始计算并更新Total（Duty + Tax + Other）")
+            
+            # 读取Tax和Other金额
+            tax_amount = self._read_amount_from_range(
+                page_index=0,  # 第一页
+                x_min=551.00, x_max=589.78,
+                y_min=571.95, y_max=601.60,
+                label="Tax"
+            )
+            
+            other_amount = self._read_amount_from_range(
+                page_index=0,  # 第一页
+                x_min=545.63, x_max=589.78,
+                y_min=595.95, y_max=625.60,
+                label="Other"
+            )
+            
+            logger.info(f"读取到 Tax: {tax_amount:.2f}, Other: {other_amount:.2f}")
+            
+            # 计算Total = Duty + Tax + Other
+            total_amount_sum = total_duty + tax_amount + other_amount
+            logger.info(f"计算的Total: {total_duty:.2f} + {tax_amount:.2f} + {other_amount:.2f} = {total_amount_sum:.2f}")
+            
+            if total_amount_sum > 0:
+                total_result = self._update_total_amount(total_amount_sum)
+                if total_result['success']:
+                    logger.info(f"✓ Total更新成功: {total_result['message']}")
+                    results['modifications_applied'].extend(total_result.get('modifications', []))
+                    results['steps_completed'].append('total_updated')
+                else:
+                    logger.warning(f"Total更新失败: {total_result['message']}")
+                    results['errors'].append(total_result.get('error', 'total_update_failed'))
+            else:
+                logger.warning("计算的Total为0，跳过Total更新")
+
             # 位置调整：差异化边距设置 - 金额3.5px，税费0px，支持智能二次修正
             logger.info("开始进行位置调整，差异化边距设置: 金额3.5px, 税费0px (使用TextWriter API)")
             alignment_results = self._adjust_text_alignment(results['modifications_applied'])
@@ -368,17 +468,25 @@ class TaxFormModifier:
             else:
                 logger.warning(f"位置调整部分失败：{alignment_results['message']}")
 
-            # 保存（使用压缩和优化选项）
+            # 保存（使用最大压缩和优化选项）
             logger.info(f"开始保存修改后的PDF到: {output_path}")
             self.doc.save(
                 output_path,
                 garbage=4,           # 最高级别的垃圾回收，移除未使用的对象
                 deflate=True,        # 启用deflate压缩
+                deflate_images=True, # 压缩图像
+                deflate_fonts=True,  # 压缩字体（重要！）
                 clean=True,          # 清理和优化PDF结构
-                pretty=False         # 不美化输出，减小文件大小
+                pretty=False,        # 不美化输出，减小文件大小
+                linear=False,        # 不使用线性化（减小文件大小）
+                no_new_id=True,      # 不生成新ID（减小文件大小）
             )
             self.doc.close()
-            logger.info("PDF文件保存并关闭成功（已启用压缩优化）")
+            logger.info("PDF文件保存并关闭成功（已启用最大压缩优化）")
+            
+            # 清理字体缓存，释放内存
+            self.font_cache.clear()
+            logger.debug(f"已清理字体缓存")
 
             duration = time.time() - start
             results['steps_completed'].append('coordinate_based_replace')
@@ -412,6 +520,23 @@ class TaxFormModifier:
 
     # =============== 内部工具函数 ===============
 
+    def _get_or_create_font(self, fontfile_path: str) -> fitz.Font:
+        """
+        获取或创建字体对象（使用缓存避免重复创建）
+        
+        Args:
+            fontfile_path: 字体文件路径
+            
+        Returns:
+            Font对象
+        """
+        if fontfile_path not in self.font_cache:
+            logger.debug(f"创建新字体对象: {fontfile_path}")
+            self.font_cache[fontfile_path] = fitz.Font(fontfile=fontfile_path)
+        else:
+            logger.debug(f"使用缓存字体对象: {fontfile_path}")
+        return self.font_cache[fontfile_path]
+
     def _update_total_entered_value(self, total_amount: float, pos_info: Dict = None) -> Dict:
         """
         更新Total Entered Value总金额
@@ -426,10 +551,11 @@ class TaxFormModifier:
             if pos_info is None:
                 pos_info = {}
             
-            # 格式化总金额（保留2位小数）
-            new_value = f"{total_amount:.2f}"
+            # 格式化总金额（第一处：整数，不带小数点；第二处：保留2位小数）
+            new_value_first = f"{int(total_amount)}"  # 第一处：整数
+            new_value_second = f"{total_amount:.2f}"  # 第二处：带小数
             
-            logger.info(f"开始更新Total Entered Value为: {new_value}")
+            logger.info(f"开始更新Total Entered Value: 第一处={new_value_first}(整数), 第二处={new_value_second}(小数)")
             
             # 如果提供了bbox，直接使用
             bbox = pos_info.get('bbox')
@@ -445,33 +571,61 @@ class TaxFormModifier:
                 page = self.doc[page_index]
                 rect = fitz.Rect(bbox)
                 
+                # ⭐ 记录修改前的原始坐标
+                original_rect = [rect.x0, rect.y0, rect.x1, rect.y1]
+                logger.info(f"=" * 60)
+                logger.info(f"[Total Value 第一处] 开始更新")
+                logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                
                 # 获取原文本格式
                 fmt = self._get_text_format_at_rect(page, rect)
                 original_text = fmt.get('original_text', '').strip()
+                logger.info(f"   原始文本: '{original_text}'")
+                logger.info(f"   目标文本: '{new_value_first}' (整数格式)")
+                logger.info(f"=" * 60)
                 
                 # 清除原文本
                 clear_rect = self._create_safe_rect(rect, margin=1.0)
                 page.add_redact_annot(clear_rect, fill=(1, 1, 1))
                 page.apply_redactions()
                 
-                # 使用TextWriter写入新值
-                success = self._try_write_with_original_font(page, rect, new_value, fmt)
+                # 使用Arial Bold字体写入新值（第一处：整数）
+                success = self._write_text_with_arial_bold(page, rect, new_value_first, fmt)
                 if not success:
-                    self._write_text_with_format(page, rect, new_value, fmt)
+                    logger.warning("Arial Bold写入失败，使用默认方法")
+                    success = self._try_write_with_original_font(page, rect, new_value_first, fmt)
+                    if not success:
+                        self._write_text_with_format(page, rect, new_value_first, fmt)
                 
-                logger.info(f"✓ Total Entered Value已更新: '{original_text}' -> '{new_value}'")
+                # ⭐ 打印修改完成后的总结
+                logger.info(f"=" * 60)
+                logger.info(f"[Total Value 第一处] 更新完成总结")
+                logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                logger.info(f"📍 修改后最终坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}] (保持原位置)")
+                logger.info(f"✓ 文本更新: '{original_text}' -> '{new_value_first}' (整数，Arial Bold字体)")
+                logger.info(f"=" * 60)
+                
+                first_modification = {
+                    'type': 'total_value',
+                    'page': page_index + 1,
+                    'rect': bbox,
+                    'old_value': original_text,
+                    'new_value': new_value_first,
+                    'original_is_bold': bool(fmt.get('flags', 0) & 16),
+                    'skip_alignment': True
+                }
+                
+                # ⭐ 继续查找第二处总金额（最后一页的 "US $金额"，使用Calibri字体）
+                second_modification = self._update_invoice_net_value(new_value_second)
+                
+                modifications = [first_modification]
+                if second_modification:
+                    modifications.append(second_modification)
                 
                 return {
                     'success': True,
-                    'message': f'已更新为{new_value}',
-                    'modifications': [{
-                        'type': 'total_value',
-                        'page': page_index + 1,
-                        'rect': bbox,
-                        'old_value': original_text,
-                        'new_value': new_value,
-                        'original_is_bold': bool(fmt.get('flags', 0) & 16)
-                    }]
+                    'message': f'已更新为第一处:{new_value_first}(整数), 第二处:{new_value_second}(小数)（共更新{len(modifications)}处）',
+                    'modifications': modifications
                 }
             else:
                 # 通过精确范围定位总金额
@@ -499,41 +653,482 @@ class TaxFormModifier:
                                     amount_bbox = sp.get('bbox')
                                     logger.info(f"✓ 在精确范围内找到总金额: '{text}' 在坐标 {amount_bbox}")
                                     
+                                    # ⭐ 记录修改前的原始坐标
+                                    original_rect = [amount_bbox[0], amount_bbox[1], amount_bbox[2], amount_bbox[3]]
+                                    logger.info(f"=" * 60)
+                                    logger.info(f"[Total Value 第一处] 开始更新")
+                                    logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                                    logger.info(f"   原始文本: '{text}'")
+                                    logger.info(f"   目标文本: '{new_value_first}' (整数格式)")
+                                    logger.info(f"=" * 60)
+                                    
                                     # 替换总金额
                                     amount_rect = fitz.Rect(amount_bbox)
                                     fmt = self._get_text_format_at_rect(page, amount_rect)
                                     
-                                    # 清除原文本
-                                    clear_rect = self._create_safe_rect(amount_rect, margin=1.0)
-                                    page.add_redact_annot(clear_rect, fill=(1, 1, 1))
-                                    page.apply_redactions()
-                                    
-                                    # 写入新值（使用原位置，不做偏移调整）
-                                    success = self._try_write_with_original_font(page, amount_rect, new_value, fmt)
+                                # 清除原文本
+                                clear_rect = self._create_safe_rect(amount_rect, margin=1.0)
+                                page.add_redact_annot(clear_rect, fill=(1, 1, 1))
+                                page.apply_redactions()
+                                
+                                # 写入新值（第一处：使用Arial Bold字体，整数格式）
+                                success = self._write_text_with_arial_bold(page, amount_rect, new_value_first, fmt)
+                                if not success:
+                                    logger.warning("Arial Bold写入失败，使用默认方法")
+                                    success = self._try_write_with_original_font(page, amount_rect, new_value_first, fmt)
                                     if not success:
-                                        self._write_text_with_format(page, amount_rect, new_value, fmt)
-                                    
-                                    logger.info(f"✓ Total Entered Value已更新: '{text}' -> '{new_value}'")
-                                    
-                                    return {
-                                        'success': True,
-                                        'message': f'已更新为{new_value}',
-                                        'modifications': [{
-                                            'type': 'total_value',
-                                            'page': page_num + 1,
-                                            'rect': amount_bbox,
-                                            'old_value': text,
-                                            'new_value': new_value,
-                                            'original_is_bold': bool(fmt.get('flags', 0) & 16),
-                                            'skip_alignment': True  # ⭐ 标记为跳过位置调整
-                                        }]
-                                    }
+                                        self._write_text_with_format(page, amount_rect, new_value_first, fmt)
+                                
+                                # ⭐ 打印修改完成后的总结
+                                logger.info(f"=" * 60)
+                                logger.info(f"[Total Value 第一处] 更新完成总结")
+                                logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                                logger.info(f"📍 修改后最终坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}] (保持原位置)")
+                                logger.info(f"✓ 文本更新: '{text}' -> '{new_value_first}' (整数，Arial Bold字体)")
+                                logger.info(f"=" * 60)
+                                
+                                first_modification = {
+                                    'type': 'total_value',
+                                    'page': page_num + 1,
+                                    'rect': amount_bbox,
+                                    'old_value': text,
+                                    'new_value': new_value_first,
+                                    'original_is_bold': bool(fmt.get('flags', 0) & 16),
+                                    'skip_alignment': True
+                                }
+                                
+                                # ⭐ 继续查找第二处总金额（最后一页的 "US $金额"，使用Calibri字体）
+                                second_modification = self._update_invoice_net_value(new_value_second)
+                                
+                                modifications = [first_modification]
+                                if second_modification:
+                                    modifications.append(second_modification)
+                                
+                                return {
+                                    'success': True,
+                                    'message': f'已更新为第一处:{new_value_first}(整数), 第二处:{new_value_second}(小数)（共更新{len(modifications)}处）',
+                                    'modifications': modifications
+                                }
                 
-                return {'success': False, 'error': '未找到Total Entered Value'}
+                # 如果未找到第一处，也尝试更新第二处
+                logger.warning("未找到Total Entered Value (第一处)，尝试更新第二处")
+                second_modification = self._update_invoice_net_value(new_value_second)
+                if second_modification:
+                    return {
+                        'success': True,
+                        'message': f'已更新为{new_value_second}（仅更新第二处）',
+                        'modifications': [second_modification]
+                    }
+                
+                return {'success': False, 'error': '未找到Total Entered Value（两处均未找到）'}
                 
         except Exception as e:
             logger.error(f"更新Total Entered Value失败: {e}", exc_info=True)
             return {'success': False, 'error': str(e)}
+
+    def _read_amount_from_range(self, page_index: int, x_min: float, x_max: float, 
+                                 y_min: float, y_max: float, label: str = "") -> float:
+        """
+        从指定范围读取金额
+        
+        Args:
+            page_index: 页面索引（0-based）
+            x_min, x_max: X轴范围
+            y_min, y_max: Y轴范围
+            label: 标签（用于日志）
+            
+        Returns:
+            金额值（float），如果未找到返回0.0
+        """
+        try:
+            if page_index < 0 or page_index >= len(self.doc):
+                logger.warning(f"页面索引{page_index}超出范围")
+                return 0.0
+            
+            page = self.doc[page_index]
+            search_rect = fitz.Rect(x_min, y_min, x_max, y_max)
+            
+            logger.info(f"读取{label}金额，范围: X[{x_min}, {x_max}], Y[{y_min}, {y_max}]")
+            
+            # 在指定范围内获取文本
+            text_dict = page.get_text("dict", clip=search_rect)
+            
+            # 查找数字文本
+            for blk in text_dict.get('blocks', []):
+                for ln in blk.get('lines', []):
+                    for sp in ln.get('spans', []):
+                        text = sp.get('text', '').strip()
+                        # 判断是否为金额（数字，可能包含逗号和小数点）
+                        clean_text = text.replace(',', '').replace('.', '').replace(' ', '')
+                        if clean_text.isdigit() and len(clean_text) >= 1:
+                            try:
+                                amount = float(text.replace(',', ''))
+                                logger.info(f"✓ 找到{label}金额: '{text}' = {amount}")
+                                return amount
+                            except ValueError:
+                                logger.warning(f"无法解析{label}金额: '{text}'")
+                                continue
+            
+            logger.warning(f"未在指定范围内找到{label}金额")
+            return 0.0
+            
+        except Exception as e:
+            logger.error(f"读取{label}金额失败: {e}", exc_info=True)
+            return 0.0
+
+    def _update_total_amount(self, total_amount: float) -> Dict:
+        """
+        更新Total总计金额（Duty + Tax + Other）
+        
+        Args:
+            total_amount: 计算好的总计金额
+            
+        Returns:
+            修改结果字典
+        """
+        try:
+            # 格式化总计金额（带千分符，保留2位小数）
+            new_value = f"{total_amount:,.2f}"
+            
+            logger.info(f"开始更新Total为: {new_value}")
+            
+            # 使用精确的搜索范围（第一页）
+            search_x_min = 532.23
+            search_x_max = 589.79
+            search_y_min = 619.95
+            search_y_max = 649.60
+            search_rect = fitz.Rect(search_x_min, search_y_min, search_x_max, search_y_max)
+            
+            logger.info(f"Total查找范围（第一页）: X[{search_x_min}, {search_x_max}], Y[{search_y_min}, {search_y_max}]")
+            
+            # 只在第一页查找Total
+            if len(self.doc) == 0:
+                logger.warning("文档没有页面")
+                return {'success': False, 'error': '文档没有页面'}
+            
+            page = self.doc[0]  # 第一页
+            page_num = 0
+            
+            logger.info(f"在第1页查找Total")
+            
+            # 在指定范围内获取文本
+            text_dict = page.get_text("dict", clip=search_rect)
+            
+            # 查找数字文本（总计金额）
+            for blk in text_dict.get('blocks', []):
+                for ln in blk.get('lines', []):
+                    for sp in ln.get('spans', []):
+                        text = sp.get('text', '').strip()
+                        # 判断是否为金额（数字，可能包含逗号和小数点）
+                        clean_text = text.replace(',', '').replace('.', '').replace(' ', '')
+                        if clean_text.isdigit() and len(clean_text) >= 2:
+                            total_bbox = sp.get('bbox')
+                            logger.info(f"✓ 在第1页精确范围内找到Total: '{text}' 在坐标 {total_bbox}")
+                            
+                            # 记录修改前的原始坐标
+                            original_rect = [total_bbox[0], total_bbox[1], total_bbox[2], total_bbox[3]]
+                            logger.info(f"=" * 60)
+                            logger.info(f"[Total] 开始更新")
+                            logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                            logger.info(f"   原始文本: '{text}'")
+                            logger.info(f"   目标文本: '{new_value}'")
+                            logger.info(f"=" * 60)
+                            
+                            # 替换总计金额
+                            total_rect = fitz.Rect(total_bbox)
+                            fmt = self._get_text_format_at_rect(page, total_rect)
+                            
+                            # 清除原文本
+                            clear_rect = self._create_safe_rect(total_rect, margin=1.0)
+                            page.add_redact_annot(clear_rect, fill=(1, 1, 1))
+                            page.apply_redactions()
+                            
+                            # 写入新值（使用Arial Bold字体）
+                            success = self._write_text_with_arial_bold(page, total_rect, new_value, fmt)
+                            if not success:
+                                logger.warning("Arial Bold写入失败，使用默认方法")
+                                success = self._try_write_with_original_font(page, total_rect, new_value, fmt)
+                                if not success:
+                                    self._write_text_with_format(page, total_rect, new_value, fmt)
+                            
+                            # 打印修改完成后的总结
+                            logger.info(f"=" * 60)
+                            logger.info(f"[Total] 更新完成总结")
+                            logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                            logger.info(f"📍 修改后最终坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}] (保持原位置)")
+                            logger.info(f"✓ 文本更新: '{text}' -> '{new_value}'")
+                            logger.info(f"=" * 60)
+                            
+                            return {
+                                'success': True,
+                                'message': f'已更新Total为{new_value}',
+                                'modifications': [{
+                                    'type': 'total',
+                                    'page': page_num + 1,
+                                    'rect': total_bbox,
+                                    'old_value': text,
+                                    'new_value': new_value,
+                                    'original_is_bold': bool(fmt.get('flags', 0) & 16),
+                                    'skip_alignment': True
+                                }]
+                            }
+            
+            logger.warning("未在第1页指定范围内找到Total")
+            return {'success': False, 'error': '未找到Total'}
+            
+        except Exception as e:
+            logger.error(f"更新Total失败: {e}", exc_info=True)
+            return {'success': False, 'error': str(e)}
+
+    def _update_total_duty(self, total_duty: float) -> Dict:
+        """
+        更新Total Duty总税费
+        
+        Args:
+            total_duty: 计算好的总税费（所有商品税费之和）
+            
+        Returns:
+            修改结果字典
+        """
+        try:
+            # 格式化总税费（带千分符，保留2位小数）
+            new_value = f"{total_duty:,.2f}"
+            
+            logger.info(f"开始更新Total Duty为: {new_value}")
+            
+            # 使用精确的搜索范围（只在第一页查找）
+            search_x_min = 532.23
+            search_x_max = 589.79
+            search_y_min = 553.95
+            search_y_max = 583.60
+            search_rect = fitz.Rect(search_x_min, search_y_min, search_x_max, search_y_max)
+            
+            logger.info(f"Total Duty查找范围（第一页）: X[{search_x_min}, {search_x_max}], Y[{search_y_min}, {search_y_max}]")
+            
+            # 只在第一页查找Total Duty
+            if len(self.doc) == 0:
+                logger.warning("文档没有页面")
+                return {'success': False, 'error': '文档没有页面'}
+            
+            page = self.doc[0]  # 第一页
+            page_num = 0
+            
+            logger.info(f"在第1页查找Total Duty")
+            
+            # 在指定范围内获取文本
+            text_dict = page.get_text("dict", clip=search_rect)
+            
+            # 查找数字文本（总税费）
+            for blk in text_dict.get('blocks', []):
+                for ln in blk.get('lines', []):
+                    for sp in ln.get('spans', []):
+                        text = sp.get('text', '').strip()
+                        # 判断是否为金额（数字，可能包含逗号和小数点）
+                        clean_text = text.replace(',', '').replace('.', '').replace(' ', '')
+                        if clean_text.isdigit() and len(clean_text) >= 2:
+                            duty_bbox = sp.get('bbox')
+                            logger.info(f"✓ 在第1页精确范围内找到Total Duty: '{text}' 在坐标 {duty_bbox}")
+                            
+                            # 记录修改前的原始坐标
+                            original_rect = [duty_bbox[0], duty_bbox[1], duty_bbox[2], duty_bbox[3]]
+                            logger.info(f"=" * 60)
+                            logger.info(f"[Total Duty] 开始更新")
+                            logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                            logger.info(f"   原始文本: '{text}'")
+                            logger.info(f"   目标文本: '{new_value}'")
+                            logger.info(f"=" * 60)
+                            
+                            # 替换总税费
+                            duty_rect = fitz.Rect(duty_bbox)
+                            fmt = self._get_text_format_at_rect(page, duty_rect)
+                            
+                            # 清除原文本
+                            clear_rect = self._create_safe_rect(duty_rect, margin=1.0)
+                            page.add_redact_annot(clear_rect, fill=(1, 1, 1))
+                            page.apply_redactions()
+                            
+                            # 写入新值（使用Arial Bold字体）
+                            success = self._write_text_with_arial_bold(page, duty_rect, new_value, fmt)
+                            if not success:
+                                logger.warning("Arial Bold写入失败，使用默认方法")
+                                success = self._try_write_with_original_font(page, duty_rect, new_value, fmt)
+                                if not success:
+                                    self._write_text_with_format(page, duty_rect, new_value, fmt)
+                            
+                            # 打印修改完成后的总结
+                            logger.info(f"=" * 60)
+                            logger.info(f"[Total Duty] 更新完成总结")
+                            logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                            logger.info(f"📍 修改后最终坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}] (保持原位置)")
+                            logger.info(f"✓ 文本更新: '{text}' -> '{new_value}'")
+                            logger.info(f"=" * 60)
+                            
+                            return {
+                                'success': True,
+                                'message': f'已更新Total Duty为{new_value}',
+                                'modifications': [{
+                                    'type': 'total_duty',
+                                    'page': page_num + 1,
+                                    'rect': duty_bbox,
+                                    'old_value': text,
+                                    'new_value': new_value,
+                                    'original_is_bold': bool(fmt.get('flags', 0) & 16),
+                                    'skip_alignment': True
+                                }]
+                            }
+            
+            logger.warning("未在第1页指定范围内找到Total Duty")
+            return {'success': False, 'error': '未找到Total Duty'}
+            
+        except Exception as e:
+            logger.error(f"更新Total Duty失败: {e}", exc_info=True)
+            return {'success': False, 'error': str(e)}
+
+    def _update_invoice_net_value(self, total_amount_str: str) -> Optional[Dict]:
+        """
+        更新最后一页的Invoice/Net Entered Value（格式：US $金额）
+        只修改金额部分，保留币种前缀
+        
+        策略：
+        1. 找到包含"Invoice/Net Entered"的文本行，获取该行的Y坐标
+        2. 在X轴[140, 380], Y轴[Invoice_y ± 20]范围内查找金额
+        
+        Args:
+            total_amount_str: 新的金额字符串（如"3164.40"）
+            
+        Returns:
+            修改信息字典或None
+        """
+        try:
+            import re
+            # 在最后一页查找
+            last_page_index = len(self.doc) - 1
+            if last_page_index < 0:
+                logger.warning("文档没有页面")
+                return None
+            
+            page = self.doc[last_page_index]
+            logger.info(f"在最后一页(第{last_page_index + 1}页)查找Invoice/Net Entered Value金额...")
+            
+            # 获取整页文本
+            text_dict = page.get_text("dict")
+            
+            # ⭐ 第一步：找到包含"Invoice/Net Entered"的文本行，获取该行的Y坐标
+            invoice_y = None
+            for blk in text_dict.get('blocks', []):
+                for ln in blk.get('lines', []):
+                    # 收集这一行的所有文本
+                    line_text = ""
+                    line_y_min = None
+                    line_y_max = None
+                    for sp in ln.get('spans', []):
+                        sp_text = sp.get('text', '').strip()
+                        line_text += sp_text + " "
+                        sp_bbox = sp.get('bbox', [])
+                        if line_y_min is None:
+                            line_y_min = sp_bbox[1]  # 顶部Y
+                            line_y_max = sp_bbox[3]  # 底部Y
+                        else:
+                            line_y_min = min(line_y_min, sp_bbox[1])
+                            line_y_max = max(line_y_max, sp_bbox[3])
+                    
+                    # 检查是否包含"Invoice"或"Net Entered"
+                    if 'Invoice' in line_text or 'Net Entered' in line_text:
+                        # 使用该行的中间Y坐标
+                        invoice_y = (line_y_min + line_y_max) / 2
+                        logger.info(f"✓ 找到 'Invoice/Net Entered' 行: '{line_text.strip()}'")
+                        logger.info(f"   行Y坐标范围: [{line_y_min:.2f}, {line_y_max:.2f}], 中间Y: {invoice_y:.2f}")
+                        break
+                if invoice_y:
+                    break
+            
+            if invoice_y is None:
+                logger.warning("未找到 'Invoice/Net Entered' 文本行，无法确定查找范围")
+                return None
+            
+            # ⭐ 第二步：在指定范围内查找金额
+            # X轴范围：[140, 380]
+            # Y轴范围：[Invoice_y ± 20]
+            search_x_min = 140
+            search_x_max = 380
+            search_y_min = invoice_y - 20
+            search_y_max = invoice_y + 20
+            search_rect = fitz.Rect(search_x_min, search_y_min, search_x_max, search_y_max)
+            
+            logger.info(f"查找范围: X[{search_x_min}, {search_x_max}], Y[{search_y_min:.2f}, {search_y_max:.2f}]")
+            
+            # 在指定范围内获取文本
+            text_dict_in_range = page.get_text("dict", clip=search_rect)
+            
+            # 查找金额数字
+            for blk in text_dict_in_range.get('blocks', []):
+                for ln in blk.get('lines', []):
+                    for sp in ln.get('spans', []):
+                        sp_text = sp.get('text', '').strip()
+                        sp_bbox = sp.get('bbox', [])
+                        
+                        # 检查是否为金额数字（可能包含$, 逗号和小数点）
+                        # 移除$符号、逗号、小数点、空格后，应该是纯数字
+                        clean_text = sp_text.replace('$', '').replace(',', '').replace('.', '').replace(' ', '').replace('US', '')
+                        
+                        if clean_text.isdigit() and len(clean_text) >= 2:  # 至少2位数字
+                            # 从原始文本中提取纯数字金额（去除US $前缀）
+                            # 匹配数字金额部分（可能带逗号）
+                            match = re.search(r'[\d,]+\.?\d*', sp_text)
+                            if match:
+                                original_amount = match.group()
+                                logger.info(f"✓ 找到金额: '{original_amount}' (完整文本: '{sp_text}') 在坐标 {sp_bbox}")
+                                
+                                # ⭐ 记录修改前的原始坐标
+                                original_rect = [sp_bbox[0], sp_bbox[1], sp_bbox[2], sp_bbox[3]]
+                                logger.info(f"=" * 60)
+                                logger.info(f"[Total Value 第二处 - Invoice/Net] 开始更新")
+                                logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                                logger.info(f"   完整文本: '{sp_text}'")
+                                logger.info(f"   原始金额: '{original_amount}'")
+                                logger.info(f"   目标金额: '{total_amount_str}' (带小数，Calibri字体)")
+                                logger.info(f"=" * 60)
+                                
+                                # 获取原文本格式
+                                amount_rect = fitz.Rect(sp_bbox)
+                                fmt = self._get_text_format_at_rect(page, amount_rect)
+                                
+                                # 清除原文本（整个span，包括US $前缀）
+                                clear_rect = self._create_safe_rect(amount_rect, margin=1.0)
+                                page.add_redact_annot(clear_rect, fill=(1, 1, 1))
+                                page.apply_redactions()
+                                
+                                # 写入新文本（保留US $前缀，使用Calibri字体）
+                                new_full_text = sp_text.replace(original_amount, total_amount_str)
+                                success = self._try_write_with_original_font(page, amount_rect, new_full_text, fmt)
+                                if not success:
+                                    self._write_text_with_format(page, amount_rect, new_full_text, fmt)
+                                
+                                # ⭐ 打印修改完成后的总结
+                                logger.info(f"=" * 60)
+                                logger.info(f"[Total Value 第二处 - Invoice/Net] 更新完成总结")
+                                logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+                                logger.info(f"📍 修改后最终坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}] (保持原位置)")
+                                logger.info(f"✓ 完整文本更新: '{sp_text}' -> '{new_full_text}' (Calibri字体)")
+                                logger.info(f"✓ 金额更新: '{original_amount}' -> '{total_amount_str}' (带小数)")
+                                logger.info(f"=" * 60)
+                                
+                                return {
+                                    'type': 'total_value_invoice',
+                                    'page': last_page_index + 1,
+                                    'rect': sp_bbox,
+                                    'old_value': original_amount,
+                                    'new_value': total_amount_str,
+                                    'original_is_bold': bool(fmt.get('flags', 0) & 16),
+                                    'skip_alignment': True
+                                }
+            
+            logger.warning("未在指定范围内找到金额数字")
+            return None
+            
+        except Exception as e:
+            logger.error(f"更新Invoice/Net Entered Value失败: {e}", exc_info=True)
+            return None
 
     def _replace_text_in_content_stream(self, page: fitz.Page, rect: fitz.Rect, new_text: str, fmt: Dict) -> bool:
         """
@@ -628,7 +1223,7 @@ class TaxFormModifier:
             return False
 
     def _register_carlito_fonts(self):
-        """提前将Calibri字体嵌入到PDF（优化：只使用粗体，全文档共享）"""
+        """配置Calibri字体路径（不预嵌入，使用时自动字体子集化）"""
         try:
             # ⭐ 只使用Calibri粗体（calibrib.ttf），不使用常规字体
             bold_path = "/app/fonts/calibrib.ttf"     # Calibri Bold
@@ -646,22 +1241,12 @@ class TaxFormModifier:
                     logger.error(f"✗ 所有粗体字体都不存在")
                     return
             
-            logger.info(f"✓ 开始将Calibri-Bold字体嵌入到PDF（优化模式：全文档共享）")
+            logger.info(f"✓ 配置Calibri-Bold字体路径（使用字体子集化，减小文件大小）")
             
-            # ⭐ 优化：只在第一页嵌入字体，然后全文档共享
-            # 这样可以大幅减小文件大小，避免重复嵌入
-            if len(self.doc) > 0 and bold_exists:
-                first_page = self.doc[0]
-                
-                # 在第一页嵌入粗体字体
-                try:
-                    bold_xref = first_page.insert_font(fontfile=bold_path)
-                    logger.info(f"✓ 已嵌入Calibri-Bold字体 (xref: {bold_xref})")
-                except Exception as e:
-                    logger.warning(f"Calibri-Bold嵌入失败: {e}")
+            # ⚠️ 不再使用 insert_font 预嵌入字体，而是让 TextWriter 在实际使用时自动进行字体子集化
+            # 这样只会嵌入实际使用的字符，大幅减小文件大小
             
-            # ⚠️ 关键：所有页面的bold和regular都使用同一个粗体字体
-            # 因为不需要常规字体，统一使用粗体
+            # 为所有页面配置字体路径
             for page_num in range(len(self.doc)):
                 self.embedded_fonts[page_num] = {
                     'bold': bold_path,
@@ -670,6 +1255,7 @@ class TaxFormModifier:
             
             logger.info(f"✓ 字体配置完成，已为{len(self.doc)}个页面配置Calibri-Bold字体")
             logger.info(f"   使用字体: {bold_path} (bold和regular统一使用此字体)")
+            logger.info(f"   优化策略: 使用字体子集化，只嵌入实际使用的字符")
                     
         except Exception as e:
             logger.error(f"嵌入Calibri字体失败: {e}")
@@ -994,7 +1580,7 @@ class TaxFormModifier:
         return None
 
     def _adjust_text_alignment(self, modifications_applied: List[Dict]) -> Dict:
-        """调整所有修改过的文本位置，金额右对齐到3.5px，税费右对齐到0px"""
+        """调整所有修改过的文本位置，金额右对齐到3.5px，税费右对齐到0px，同时调整Y轴与税率对齐"""
         try:
             adjusted_count = 0
             failed_count = 0
@@ -1005,7 +1591,69 @@ class TaxFormModifier:
                 'tax': 0        # 税费边距
             }
             
-            logger.info(f"开始调整{len(modifications_applied)}个文本位置，差异化边距: 金额{margin_settings['amount']}px, 税费{margin_settings['tax']}px")
+            logger.info(f"开始调整{len(modifications_applied)}个文本位置，差异化边距: 金额{margin_settings['amount']}px, 税费{margin_settings['tax']}px，同时进行Y轴对齐")
+            
+            # ⭐ 第一步：收集每个商品的税率文本顶部Y坐标（并分析实际文本位置）
+            items_rate_y0 = {}  # {line_no: rate_top_y}
+            for mod in modifications_applied:
+                if mod.get('type') == 'tax':
+                    rate_bbox = mod.get('rate_bbox')
+                    line_no = mod.get('line_no')
+                    page_num = mod.get('page', 1)
+                    
+                    if rate_bbox and len(rate_bbox) >= 4 and line_no:
+                        # 提取税率文本的顶部Y坐标（bbox格式：[x0, y0, x1, y1]）
+                        rate_top_y = rate_bbox[1]  # Y0 = 顶部（可能包含空白）
+                        
+                        # ⭐ 读取税率文本的实际内容和精确位置
+                        try:
+                            page_index = page_num - 1
+                            if 0 <= page_index < len(self.doc):
+                                page = self.doc[page_index]
+                                rate_rect = fitz.Rect(rate_bbox)
+                                
+                                # 获取税率文本的详细信息
+                                text_dict = page.get_text("dict", clip=rate_rect)
+                                
+                                logger.info(f"=" * 70)
+                                logger.info(f"📊 商品{line_no}的税率文本分析:")
+                                logger.info(f"   提供的rate_bbox: [{rate_bbox[0]:.2f}, {rate_bbox[1]:.2f}, {rate_bbox[2]:.2f}, {rate_bbox[3]:.2f}]")
+                                
+                                # 分析所有文本块
+                                if text_dict and 'blocks' in text_dict:
+                                    for blk_idx, blk in enumerate(text_dict['blocks']):
+                                        for ln_idx, ln in enumerate(blk.get('lines', [])):
+                                            for sp_idx, sp in enumerate(ln.get('spans', [])):
+                                                span_text = sp.get('text', '').strip()
+                                                span_bbox = sp.get('bbox', [])
+                                                span_size = sp.get('size', 0)
+                                                
+                                                if span_text:  # 只显示有内容的span
+                                                    logger.info(f"   实际文本span: '{span_text}'")
+                                                    logger.info(f"   实际span bbox: [{span_bbox[0]:.2f}, {span_bbox[1]:.2f}, {span_bbox[2]:.2f}, {span_bbox[3]:.2f}]")
+                                                    logger.info(f"   字号: {span_size:.2f}pt")
+                                                    logger.info(f"   ⚠️  bbox顶部Y与span顶部Y的差异: {span_bbox[1] - rate_bbox[1]:.2f}px")
+                                                    
+                                                    # 使用实际span的Y0作为对齐目标（去除空白）
+                                                    actual_rate_y0 = span_bbox[1]
+                                                    items_rate_y0[line_no] = actual_rate_y0
+                                                    logger.info(f"   ✓ 使用实际span顶部Y作为对齐目标: {actual_rate_y0:.2f}")
+                                                    break
+                                            else:
+                                                continue
+                                            break
+                                        else:
+                                            continue
+                                        break
+                                else:
+                                    # 如果无法读取span，使用原始bbox
+                                    logger.warning(f"   ⚠️  无法读取税率文本详细信息，使用rate_bbox顶部Y: {rate_top_y:.2f}")
+                                    items_rate_y0[line_no] = rate_top_y
+                                
+                                logger.info(f"=" * 70)
+                        except Exception as e:
+                            logger.warning(f"分析税率文本时出错: {e}，使用原始bbox Y坐标")
+                            items_rate_y0[line_no] = rate_top_y
             
             for mod in modifications_applied:
                 try:
@@ -1038,6 +1686,13 @@ class TaxFormModifier:
                     page = self.doc[page_index]
                     rect = fitz.Rect(rect_list)
                     
+                    # ⭐ 第二步：获取该商品的税率顶部Y坐标作为对齐目标
+                    target_rate_y0 = items_rate_y0.get(line_no)
+                    if target_rate_y0 is not None:
+                        logger.info(f"调整{mod_type} {line_no}: 将顶部Y对齐到税率顶部Y={target_rate_y0:.2f}")
+                    else:
+                        logger.debug(f"调整{mod_type} {line_no}: 未提供税率Y坐标，保持原Y坐标")
+                    
                     logger.debug(f"调整{mod_type} {line_no} 在页面{page_num}, 坐标{rect_list}, 目标边距{target_margin}px, 原始粗体={original_is_bold}")
                     
                     # 获取当前位置的文本和格式
@@ -1055,8 +1710,12 @@ class TaxFormModifier:
                     
                     logger.debug(f"找到当前文本: '{current_text}'")
                     
-                    # 右对齐调整（传递原始粗体属性）
-                    result = self._realign_text_to_margin(page, rect, current_text, current_fmt, target_margin, mod_type, line_no, original_is_bold)
+                    # ⭐ 第三步：执行右对齐调整（同时传递税率顶部Y坐标进行Y轴对齐）
+                    result = self._realign_text_to_margin(
+                        page, rect, current_text, current_fmt, 
+                        target_margin, mod_type, line_no, 
+                        original_is_bold, target_rate_y0
+                    )
                     if result['success']:
                         adjusted_count += 1
                         # 更新坐标记录
@@ -1100,9 +1759,22 @@ class TaxFormModifier:
                 'message': f"位置调整失败: {e}"
             }
 
-    def _realign_text_to_margin(self, page: fitz.Page, rect: fitz.Rect, text: str, fmt: Dict, target_margin: float, mod_type: str, line_no: str, original_is_bold: bool = True) -> Dict:
-        """将文本重新对齐到指定边距"""
+    def _realign_text_to_margin(self, page: fitz.Page, rect: fitz.Rect, text: str, fmt: Dict, target_margin: float, mod_type: str, line_no: str, original_is_bold: bool = True, target_rate_y0: Optional[float] = None) -> Dict:
+        """
+        将文本重新对齐到指定边距，同时调整Y轴与税率对齐
+        
+        Args:
+            target_rate_y0: 税率文本的顶部Y坐标，如果提供则将金额/税费的顶部Y调整为此值
+        """
         try:
+            # ⭐ 记录修改前的原始坐标
+            original_rect = [rect.x0, rect.y0, rect.x1, rect.y1]
+            logger.info(f"=" * 60)
+            logger.info(f"[{mod_type}] {line_no} 开始位置调整")
+            logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+            logger.info(f"   原始文本: '{text.strip()}'")
+            logger.info(f"=" * 60)
+            
             # 确保文本清洁：去除前导/尾随空格
             clean_text = text.strip()
             logger.debug(f"原始文本: '{text}' -> 清洁文本: '{clean_text}'")
@@ -1137,13 +1809,39 @@ class TaxFormModifier:
             if obb and len(obb) >= 4:
                 baseline_y = obb[3]
             
+            # ⭐ Y轴对齐核心逻辑：将金额/税费的顶部Y调整为税率的顶部Y
+            current_top_y = rect.y0     # 当前文本的顶部Y
+            current_bottom_y = rect.y1  # 当前文本的底部Y
+            text_height = current_bottom_y - current_top_y  # 文本高度（保持不变）
+            
+            if target_rate_y0 is not None:
+                # 提供了税率顶部Y坐标，进行Y轴对齐
+                y_offset = target_rate_y0 - current_top_y  # 计算需要移动的距离
+                
+                # 调整后的Y坐标
+                new_top_y = target_rate_y0  # 新顶部Y = 税率顶部Y
+                new_bottom_y = target_rate_y0 + text_height  # 新底部Y = 新顶部Y + 原文本高度
+                
+                # 同步调整baseline_y
+                baseline_y += y_offset
+                
+                logger.info(f"✓ [{mod_type}] {line_no} Y轴对齐到税率:")
+                logger.info(f"   原顶部Y: {current_top_y:.2f} -> 新顶部Y: {new_top_y:.2f} (税率顶部)")
+                logger.info(f"   原底部Y: {current_bottom_y:.2f} -> 新底部Y: {new_bottom_y:.2f}")
+                logger.info(f"   Y轴偏移: {y_offset:+.2f}px | 文本高度: {text_height:.2f}px")
+            else:
+                # 未提供税率Y坐标，保持原Y坐标
+                new_top_y = current_top_y
+                new_bottom_y = current_bottom_y
+                logger.debug(f"[{mod_type}] {line_no} 未提供税率Y坐标，保持原Y坐标")
+            
             new_insert_point = fitz.Point(right_aligned_x, baseline_y)
             
             logger.info(f"[{mod_type}] {line_no} 右对齐计算:")
             logger.info(f"  文本: '{clean_text}' | 字号: {fontsize:.1f}pt | 宽度: {text_width:.2f}px")
             logger.info(f"  边框位置: {cell_right_edge:.2f}px | 目标边距: {target_margin}px")
             logger.info(f"  计算位置: {cell_right_edge:.2f} - {target_margin} - {text_width:.2f} = {right_aligned_x:.2f}")
-            logger.info(f"  最终坐标: ({right_aligned_x:.2f}, {baseline_y:.2f})")
+            logger.info(f"  最终坐标: X={right_aligned_x:.2f}, baseline_y={baseline_y:.2f}, Y=[{new_top_y:.2f}, {new_bottom_y:.2f}]")
             
             # 清除当前文本（使用安全边距）
             clear_rect = self._create_safe_rect(rect, margin=1.0)
@@ -1154,14 +1852,14 @@ class TaxFormModifier:
             # 在新位置写入文本，优先使用原始字体逻辑
             color = fmt.get('color', 0)
             
-            # 创建临时格式用于写入
+            # 创建临时格式用于写入（使用调整后的Y坐标）
             temp_fmt = dict(fmt)
             temp_fmt['baseline_y'] = baseline_y
-            temp_fmt['original_bbox'] = [right_aligned_x, rect.y0, right_aligned_x + text_width, rect.y1]
+            temp_fmt['original_bbox'] = [right_aligned_x, new_top_y, right_aligned_x + text_width, new_bottom_y]
             temp_fmt['flags'] = flags  # 使用正确的粗体标志
             
-            # 先尝试原始字体候选 (使用清洁文本)
-            temp_rect = fitz.Rect(right_aligned_x, rect.y0, right_aligned_x + text_width, rect.y1)
+            # 先尝试原始字体候选 (使用清洁文本，使用调整后的Y坐标)
+            temp_rect = fitz.Rect(right_aligned_x, new_top_y, right_aligned_x + text_width, new_bottom_y)
             success = self._try_write_with_original_font(page, temp_rect, clean_text, temp_fmt)
             
             if not success:
@@ -1176,8 +1874,8 @@ class TaxFormModifier:
                     raise Exception(error_msg)
                     
                 try:
-                    # 使用原始文本的实际高度，强制6和8适配
-                    font_obj = fitz.Font(fontfile=fontfile_path)
+                    # 使用原始文本的实际高度，强制6和8适配（使用缓存字体对象）
+                    font_obj = self._get_or_create_font(fontfile_path)
                     tw = fitz.TextWriter(page.rect)
                     
                     # 获取原始文本的实际高度
@@ -1221,33 +1919,36 @@ class TaxFormModifier:
                     logger.error(error_msg)
                     raise Exception(error_msg)
             
-            # 验证右对齐效果并进行二次修正
-            # 传递字体文件路径供二次修正使用
-            page_index = page.number
-            font_type = 'bold' if is_bold else 'regular'
-            used_fontfile = self.embedded_fonts.get(page_index, {}).get(font_type)
+            # ⭐ 无痕写入：直接使用原始格式在计算好的位置写入
+            logger.info(f"✓ [{mod_type}] {line_no} 文本写入完成")
             
-            final_position, final_margin = self._verify_and_correct_alignment(
-                page, clean_text, new_insert_point, cell_right_edge, target_margin, 
-                fontsize, used_fontfile, fmt, mod_type, line_no
-            )
+            # 计算最终的矩形范围（使用调整后的Y坐标）
+            final_text_width = text_width
+            final_rect = [right_aligned_x, new_top_y, right_aligned_x + final_text_width, new_bottom_y]
             
-            if final_margin is not None:
-                margin_status = "✓" if abs(final_margin - target_margin) <= 0.5 else "⚠"
-                logger.info(f"{margin_status} [{mod_type}] {line_no} 位置调整完成: '{clean_text}' 最终右边距: {final_margin:.2f}px (目标: {target_margin}px)")
-            else:
-                logger.info(f"[{mod_type}] {line_no} 位置调整完成: '{clean_text}' -> {final_position}")
-            
-            # 计算最终的矩形范围
-            final_text_width = cell_right_edge - final_position.x - (final_margin or target_margin)
+            # ⭐ 打印最终修改完成后的坐标
+            logger.info(f"=" * 60)
+            logger.info(f"[{mod_type}] {line_no} 位置调整完成总结")
+            logger.info(f"📍 修改前原始坐标: [{original_rect[0]:.2f}, {original_rect[1]:.2f}, {original_rect[2]:.2f}, {original_rect[3]:.2f}]")
+            logger.info(f"📍 修改后最终坐标: [{final_rect[0]:.2f}, {final_rect[1]:.2f}, {final_rect[2]:.2f}, {final_rect[3]:.2f}]")
+            logger.info(f"📊 坐标变化:")
+            logger.info(f"   X轴: {original_rect[0]:.2f} -> {final_rect[0]:.2f} (偏移 {final_rect[0] - original_rect[0]:+.2f}px)")
+            logger.info(f"   Y轴顶部: {original_rect[1]:.2f} -> {final_rect[1]:.2f} (偏移 {final_rect[1] - original_rect[1]:+.2f}px)")
+            logger.info(f"   Y轴底部: {original_rect[3]:.2f} -> {final_rect[3]:.2f} (偏移 {final_rect[3] - original_rect[3]:+.2f}px)")
+            logger.info(f"   计算右边距: {cell_right_edge - final_rect[2]:.2f}px (目标: {target_margin}px)")
+            if target_rate_y0 is not None:
+                logger.info(f"   Y轴已对齐到税率顶部Y: {target_rate_y0:.2f}")
+            logger.info(f"=" * 60)
             
             return {
                 'success': True,
-                'new_rect': [final_position.x, rect.y0, final_position.x + final_text_width, rect.y1],
-                'new_position': [final_position.x, final_position.y],
-                'actual_margin': final_margin,
+                'new_rect': final_rect,
+                'new_position': [right_aligned_x, baseline_y],
+                'actual_margin': cell_right_edge - final_rect[2],
                 'text_width': final_text_width,
-                'correction_applied': final_position.x != right_aligned_x
+                'correction_applied': False,  # 无二次修正
+                'y_aligned': target_rate_y0 is not None,
+                'aligned_to_rate_y': target_rate_y0
             }
             
         except Exception as e:
@@ -1256,143 +1957,6 @@ class TaxFormModifier:
                 'success': False,
                 'error': str(e)
             }
-
-    def _verify_right_alignment(self, page: fitz.Page, text: str, insert_point: fitz.Point, cell_right_edge: float, target_margin: float) -> Optional[float]:
-        """验证文本右对齐效果，返回实际右边距"""
-        try:
-            # 在插入点附近搜索文本
-            search_rect = fitz.Rect(insert_point.x - 10, insert_point.y - 10, cell_right_edge + 5, insert_point.y + 10)
-            found = page.search_for(text, clip=search_rect)
-            
-            if found:
-                actual_bbox = found[0]
-                actual_right_edge = actual_bbox.x1
-                actual_margin = cell_right_edge - actual_right_edge
-                
-                logger.debug(f"右对齐验证: 文本'{text}' 实际右边={actual_right_edge:.2f}, 单元格右边={cell_right_edge:.2f}, 边距={actual_margin:.2f}px")
-                return actual_margin
-            else:
-                logger.debug(f"右对齐验证失败: 未在{search_rect}范围内找到文本'{text}'")
-                return None
-                
-        except Exception as e:
-            logger.debug(f"右对齐验证出错: {e}")
-            return None
-
-    def _verify_and_correct_alignment(self, page: fitz.Page, text: str, initial_point: fitz.Point, 
-                                    cell_right_edge: float, target_margin: float, fontsize: float, 
-                                    fontfile_path: Optional[str], fmt: Dict, mod_type: str, line_no: str) -> Tuple[fitz.Point, Optional[float]]:
-        """验证文本右对齐效果，如果偏差过大则进行二次修正"""
-        try:
-            # 第一次验证
-            actual_margin = self._verify_right_alignment(page, text, initial_point, cell_right_edge, target_margin)
-            
-            if actual_margin is None:
-                logger.warning(f"[{mod_type}] {line_no} 无法验证文本位置，使用初始位置")
-                return initial_point, None
-            
-            margin_error = abs(actual_margin - target_margin)
-            logger.debug(f"[{mod_type}] {line_no} 初次验证: 实际边距={actual_margin:.2f}px, 偏差={margin_error:.2f}px")
-            
-            # 如果偏差在容错范围内，直接返回
-            if margin_error <= 0.5:
-                logger.debug(f"[{mod_type}] {line_no} 位置精度满足要求，无需修正")
-                return initial_point, actual_margin
-            
-            # 偏差过大，需要二次修正
-            logger.info(f"[{mod_type}] {line_no} 边距偏差{margin_error:.2f}px过大，启动二次修正")
-            
-            # 计算修正量：当前偏差量
-            correction_offset = actual_margin - target_margin
-            corrected_x = initial_point.x + correction_offset
-            corrected_point = fitz.Point(corrected_x, initial_point.y)
-            
-            logger.info(f"[{mod_type}] {line_no} 修正计算: 原位置X={initial_point.x:.2f} + 修正量{correction_offset:.2f} = 新位置X={corrected_x:.2f}")
-            
-            # 清除当前文本
-            search_rect = fitz.Rect(initial_point.x - 10, initial_point.y - 10, cell_right_edge + 5, initial_point.y + 10)
-            found = page.search_for(text, clip=search_rect)
-            if found:
-                clear_rect = self._create_safe_rect(found[0], margin=1.0)
-                page.add_redact_annot(clear_rect, fill=(1, 1, 1))
-                page.apply_redactions()
-                logger.debug(f"[{mod_type}] {line_no} 已清除旧文本用于二次修正")
-            
-            # 在修正位置重新写入文本
-            color = fmt.get('color', 0)
-            flags = fmt.get('flags', 0)
-            is_bold = bool(flags & 16)
-            
-            # 使用TextWriter进行写入
-            if not fontfile_path or not os.path.exists(fontfile_path):
-                error_msg = f"[{mod_type}] {line_no} 二次修正失败: 字体文件不可用 {fontfile_path}"
-                logger.error(error_msg)
-                raise Exception(error_msg)
-                
-            try:
-                # 使用原始文本的实际高度，强制6和8适配
-                font_obj = fitz.Font(fontfile=fontfile_path)
-                tw = fitz.TextWriter(page.rect)
-                
-                # 获取原始文本的实际高度
-                original_bbox = fmt.get('original_bbox')
-                if original_bbox and len(original_bbox) >= 4:
-                    original_height = original_bbox[3] - original_bbox[1]
-                    top_y = corrected_point.y - original_height
-                else:
-                    # 回退到标准数字高度
-                    original_height = fontsize * 0.7
-                    top_y = corrected_point.y - original_height
-                
-                # 创建固定高度文本框，强制所有字符适配
-                text_bbox = fitz.Rect(
-                    corrected_point.x,
-                    top_y,
-                    corrected_point.x + len(text) * fontsize * 2,
-                    top_y + original_height
-                )
-                
-                overflow = tw.fill_textbox(text_bbox, text, font=font_obj, fontsize=fontsize, align=0, warn=False)
-                
-                # 检查溢出（overflow可能是int、float或其他类型）
-                has_overflow = False
-                try:
-                    has_overflow = (isinstance(overflow, (int, float)) and overflow > 0)
-                except:
-                    has_overflow = False
-                
-                if has_overflow:
-                    # 溢出则扩展宽度
-                    tw = fitz.TextWriter(page.rect)
-                    text_bbox = fitz.Rect(corrected_point.x, top_y,
-                                         corrected_point.x + len(text) * fontsize * 3, top_y + original_height)
-                    tw.fill_textbox(text_bbox, text, font=font_obj, fontsize=fontsize, align=0, warn=False)
-                
-                tw.write_text(page, color=color, morph=None)
-                logger.info(f"[{mod_type}] {line_no} 二次修正: 使用Calibri字体(固定高度={original_height:.2f})")
-            except Exception as e:
-                error_msg = f"[{mod_type}] {line_no} 二次修正失败: TextWriter写入失败: {e}"
-                logger.error(error_msg)
-                raise Exception(error_msg)
-            
-            # 验证二次修正效果
-            final_margin = self._verify_right_alignment(page, text, corrected_point, cell_right_edge, target_margin)
-            
-            if final_margin is not None:
-                final_error = abs(final_margin - target_margin)
-                if final_error <= margin_error:  # 修正有效
-                    logger.info(f"[{mod_type}] {line_no} 二次修正成功: {actual_margin:.2f}px -> {final_margin:.2f}px (偏差: {final_error:.2f}px)")
-                    return corrected_point, final_margin
-                else:
-                    logger.warning(f"[{mod_type}] {line_no} 二次修正未改善，保持原位置")
-                    return initial_point, actual_margin
-            else:
-                logger.warning(f"[{mod_type}] {line_no} 二次修正后无法验证，使用修正位置")
-                return corrected_point, None
-                
-        except Exception as e:
-            logger.error(f"[{mod_type}] {line_no} 二次修正过程出错: {e}")
-            return initial_point, actual_margin if 'actual_margin' in locals() else None
 
     def _detect_table_border_position(self, original_right_x: float, mod_type: str, line_no: str) -> float:
         """检测真实的表格边框线位置"""
@@ -1417,6 +1981,100 @@ class TaxFormModifier:
             logger.debug(f"边框位置检测失败: {e}")
             return original_right_x
 
+    def _write_text_with_arial_bold(self, page: fitz.Page, rect: fitz.Rect, text: str, fmt: Dict) -> bool:
+        """使用Arial Bold字体写入文本（用于总金额和总Duty）"""
+        try:
+            fontsize = float(fmt.get('fontsize', 8.0))
+            color = fmt.get('color', 0)
+            
+            # 使用原始位置
+            insert_point = self._get_insert_point_from_format(fmt)
+            
+            # Arial Bold字体路径
+            arial_bold_paths = [
+                "/www/wwwroot/PDF-Modifer/MVP/fonts/arialbd.ttf",
+                "/app/fonts/arialbd.ttf",
+                "fonts/arialbd.ttf"
+            ]
+            
+            fontfile_path = None
+            for path in arial_bold_paths:
+                if os.path.exists(path):
+                    fontfile_path = path
+                    logger.info(f"找到Arial Bold字体: {path}")
+                    break
+            
+            if not fontfile_path:
+                logger.warning(f"未找到Arial Bold字体文件，尝试的路径: {arial_bold_paths}")
+                return False
+            
+            try:
+                # 使用原始文本的实际高度（使用缓存字体对象）
+                font_obj = self._get_or_create_font(fontfile_path)
+                tw = fitz.TextWriter(page.rect)
+                
+                # 获取原始文本的实际高度
+                original_bbox = fmt.get('original_bbox')
+                if original_bbox and len(original_bbox) >= 4:
+                    original_height = original_bbox[3] - original_bbox[1]
+                    top_y = insert_point.y - original_height
+                    logger.debug(f"使用原始文本高度: {original_height:.2f}px")
+                else:
+                    # 使用标准数字高度
+                    original_height = fontsize * 0.7
+                    top_y = insert_point.y - original_height
+                    logger.debug(f"使用标准数字高度: {original_height:.2f}px")
+                
+                # 创建固定高度的文本框
+                text_bbox = fitz.Rect(
+                    insert_point.x,
+                    top_y,
+                    insert_point.x + len(text) * fontsize * 2,
+                    top_y + original_height
+                )
+                
+                # 使用fill_textbox
+                overflow = tw.fill_textbox(
+                    text_bbox,
+                    text,
+                    font=font_obj,
+                    fontsize=fontsize,
+                    align=fitz.TEXT_ALIGN_LEFT,
+                    warn=False
+                )
+                
+                # 检查溢出
+                has_overflow = False
+                try:
+                    has_overflow = (isinstance(overflow, (int, float)) and overflow > 0)
+                except:
+                    has_overflow = False
+                
+                if has_overflow:
+                    logger.warning(f"文本框宽度溢出: {overflow}字符，扩展宽度")
+                    tw = fitz.TextWriter(page.rect)
+                    text_bbox = fitz.Rect(
+                        insert_point.x,
+                        top_y,
+                        insert_point.x + len(text) * fontsize * 3,
+                        top_y + original_height
+                    )
+                    tw.fill_textbox(text_bbox, text, font=font_obj, fontsize=fontsize, align=0, warn=False)
+                
+                # 写入页面
+                tw.write_text(page, color=color, morph=None)
+                
+                logger.info(f"✓ 成功使用Arial Bold字体写入: '{text}' (字号={fontsize:.1f}pt)")
+                return True
+                
+            except Exception as e:
+                logger.error(f"✗ Arial Bold写入失败: {e}")
+                return False
+            
+        except Exception as e:
+            logger.error(f"Arial Bold写入过程出错: {e}")
+            return False
+
     def _write_text_simple(self, page: fitz.Page, rect: fitz.Rect, text: str, fmt: Dict) -> bool:
         """使用TextWriter简单模式写入文本（用于税费初始替换）"""
         try:
@@ -1438,8 +2096,8 @@ class TaxFormModifier:
                 return False
             
             try:
-                # ⭐ 使用简单的append模式（不使用fill_textbox）
-                font_obj = fitz.Font(fontfile=fontfile_path)
+                # ⭐ 使用简单的append模式（不使用fill_textbox，使用缓存字体对象）
+                font_obj = self._get_or_create_font(fontfile_path)
                 tw = fitz.TextWriter(page.rect)
                 tw.append(insert_point, text, font=font_obj, fontsize=fontsize)
                 tw.write_text(page, color=color)
@@ -1478,8 +2136,8 @@ class TaxFormModifier:
                 return False
             
             try:
-                # ⭐ 改进方案：使用原始文本的实际高度，强制6和8适配
-                font_obj = fitz.Font(fontfile=fontfile_path)
+                # ⭐ 改进方案：使用原始文本的实际高度，强制6和8适配（使用缓存字体对象）
+                font_obj = self._get_or_create_font(fontfile_path)
                 tw = fitz.TextWriter(page.rect)
                 
                 # 获取原始文本的实际高度（从fmt中）
@@ -1712,8 +2370,8 @@ class TaxFormModifier:
             raise Exception(error_msg)
         
         try:
-            # 使用原始文本的实际高度，强制6和8适配
-            font_obj = fitz.Font(fontfile=fontfile_path)
+            # 使用原始文本的实际高度，强制6和8适配（使用缓存字体对象）
+            font_obj = self._get_or_create_font(fontfile_path)
             tw = fitz.TextWriter(page.rect)
             
             # 获取原始文本的实际高度
