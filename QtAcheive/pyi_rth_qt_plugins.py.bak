@@ -1,0 +1,33 @@
+import os
+import sys
+
+# Minimal Qt plugin path setup - avoid any operations that could crash
+try:
+    if getattr(sys, 'frozen', False):
+        base_dir = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
+    else:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    candidate_roots = [
+        base_dir,
+        os.path.join(base_dir, '_internal'),
+    ]
+
+    plugins_dir = None
+    for root in candidate_roots:
+        for qt_dir_name in ('Qt5', 'Qt'):
+            candidate = os.path.join(root, 'PyQt5', qt_dir_name, 'plugins')
+            if os.path.isdir(candidate):
+                plugins_dir = candidate
+                break
+        if plugins_dir:
+            break
+
+    if plugins_dir:
+        os.environ.setdefault('QT_PLUGIN_PATH', plugins_dir)
+        os.environ.setdefault('QT_QPA_PLATFORM_PLUGIN_PATH', os.path.join(plugins_dir, 'platforms'))
+        os.environ.setdefault('QT_QPA_PLATFORM', 'windows')
+        os.environ.setdefault('QT_OPENGL', 'software')
+except Exception:
+    # Silently fail - do not break program startup
+    pass
